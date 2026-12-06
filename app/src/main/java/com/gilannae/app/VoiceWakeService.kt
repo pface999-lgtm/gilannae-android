@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -36,7 +37,8 @@ import android.util.Log
  *   (서비스·알림·권한·앱 실행 흐름은 그대로 재사용)
  *
  * ※ Android 10 이상은 백그라운드 앱의 화면 실행이 제한됩니다.
- *   그래서 앱이 열리지 않으면 "길안내 호출을 들었습니다" 알림(전체 화면 인텐트)도 함께 띄웁니다.
+ *   "다른 앱 위에 표시"(SYSTEM_ALERT_WINDOW) 권한이 있으면 호출어를 들었을 때 앱 화면을 바로 열고,
+ *   권한이 없을 때만 "길안내 호출을 들었습니다" 알림(전체 화면 인텐트)으로 알려 줍니다.
  *   가장 확실한 호출 방법은 이 앱을 기본 어시스턴트로 등록하는 것입니다.
  */
 class VoiceWakeService : Service(), RecognitionListener {
@@ -284,12 +286,18 @@ class VoiceWakeService : Service(), RecognitionListener {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             putExtra(MainActivity.EXTRA_WOKE_BY_VOICE, true)
         }
-        runCatching { startActivity(intent) }
-            .onFailure { Log.w(TAG, "호출어로 앱을 열지 못했습니다.", it) }
 
         pausedUntil = SystemClock.elapsedRealtime() + WAKE_COOLDOWN_MS
 
-        // 백그라운드 화면 실행이 막힌 기기에서는 알림으로 열 수 있게 합니다.
+        // "다른 앱 위에 표시" 권한이 있으면 Android 10 이상에서도 백그라운드에서 화면을 바로 열 수 있습니다.
+        if (Settings.canDrawOverlays(this)) {
+            val opened = runCatching { startActivity(intent) }
+                .onFailure { Log.w(TAG, "호출어로 앱을 열지 못했습니다.", it) }
+                .isSuccess
+            if (opened) return
+        }
+
+        // 권한이 없거나 화면 실행이 막힌 기기에서는 알림으로 열 수 있게 합니다.
         handler.postDelayed({
             if (!appInForeground) postWakeNotification()
         }, 1200L)

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
@@ -71,6 +73,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
@@ -93,7 +98,32 @@ private val AlertBg = Color(0xFFFFF3E0)
 /** 화면 상태. Activity 가 값을 바꾸면 Compose 가 다시 그립니다. */
 class GilannaeUiState {
     var page by mutableStateOf("home")
-    var signupRole by mutableStateOf("parent")
+
+    // ---------------------------------------------- 회원가입·로그인 (v0.7.0)
+
+    /** 지금 로그인한 사용자. 로그아웃 상태이면 null */
+    var userProfile by mutableStateOf<UserProfile?>(null)
+
+    /** 가입한 계정이 하나라도 있는지 (첫 화면 안내 문구용) */
+    var hasAccount by mutableStateOf(false)
+
+    /** 회원가입 화면 입력값 */
+    var signupRole by mutableStateOf(UserProfile.ROLE_SENIOR)
+    var signupName by mutableStateOf("")
+    var signupBirthDate by mutableStateOf("")
+    var signupPhone by mutableStateOf("")
+    var signupUserId by mutableStateOf("")
+    var signupPassword by mutableStateOf("")
+    var signupPasswordConfirm by mutableStateOf("")
+    var signupError by mutableStateOf("")
+
+    /** 로그인 화면 입력값 */
+    var loginUserId by mutableStateOf("")
+    var loginPassword by mutableStateOf("")
+    var loginError by mutableStateOf("")
+
+    /** "다른 앱 위에 표시" 권한을 안내하는 창 */
+    var overlayDialogOpen by mutableStateOf(false)
 
     var destination by mutableStateOf("")
     var mode by mutableStateOf(TravelMode.TRANSIT)
@@ -185,6 +215,9 @@ class MainActivity : ComponentActivity() {
 
     private var pendingVoiceAction: (() -> Unit)? = null
 
+    /** "다른 앱 위에 표시" 설정 화면에 다녀온 뒤 상시 음성 호출을 이어서 켜기 위한 표시 */
+    private var pendingWakeStart = false
+
     /** 실시간 대중교통 조회용 (화면 밖에서 받아 와 결과만 화면 상태에 옮깁니다) */
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var transitJob: Job? = null
@@ -227,8 +260,7 @@ class MainActivity : ComponentActivity() {
         welfare = WelfareRepository(this)
         family = FamilyNotificationHelper(this)
 
-        store.seedSampleMedicationIfNeeded()
-        store.seedSampleVitalsIfNeeded()
+        store.wipeLegacySampleDataIfNeeded()
         refreshSavedData()
         ui.wakeEnabled = VoiceWakeService.isEnabled(this)
 
@@ -310,15 +342,38 @@ class MainActivity : ComponentActivity() {
         ui.vitals = store.vitals()
         ui.familyVitalsLinked = store.isFamilyLinked()
         ui.preferredMapApp = store.preferredMapApp()
-        ui.birthYear = store.birthYear()
-        ui.age = welfare.ageOf(ui.birthYear)
-        ui.benefits = welfare.benefitsFor(ui.birthYear)
-        ui.notReceivedCount = welfare.notReceived(ui.birthYear).size
-        ui.receivedCount = welfare.receivedCount(ui.birthYear)
+
+        // 로그인한 사용자가 있으면 생년월일로 만 나이를 계산해 복지 혜택에 바로 반영합니다.
+        val profile = store.currentUser()
+        ui.userProfile = profile
+        ui.hasAccount = store.hasAccount()
+        if (profile != null) {
+            ui.birthYear = profile.birthDate.year
+            ui.age = welfare.ageOfBirthDate(profile.birthDate)
+            ui.benefits = welfare.benefitsForAge(ui.age)
+            ui.notReceivedCount = welfare.notReceivedForAge(ui.age).size
+            ui.receivedCount = welfare.receivedCountForAge(ui.age)
+        } else {
+            ui.birthYear = store.birthYear()
+            ui.age = welfare.ageOf(ui.birthYear)
+            ui.benefits = welfare.benefitsFor(ui.birthYear)
+            ui.notReceivedCount = welfare.notReceived(ui.birthYear).size
+            ui.receivedCount = welfare.receivedCount(ui.birthYear)
+        }
+
         ui.guardianSaved = family.hasGuardian()
         ui.familyRequests = family.requests()
         if (ui.guardianName.isBlank()) ui.guardianName = family.guardianName().orEmpty()
         if (ui.guardianPhone.isBlank()) ui.guardianPhone = family.guardianPhone().orEmpty()
+    }
+
+    /**
+     * 복지 혜택을 고를 기준 나이.
+     * 로그인 전에는 생년월일이 없어 출생연도로, 로그인 후에는 생년월일로 정확히 계산합니다.
+     */
+    private fun benefitAge(): Int {
+        val profile = store.currentUser()
+        return if (profile != null) welfare.ageOfBirthDate(profile.birthDate) else welfare.ageOf(store.birthYear())
     }
 
     // --------------------------------------------------------------- 음성 대화
@@ -356,7 +411,7 @@ class MainActivity : ComponentActivity() {
             parts.add(sentence)
         }
 
-        val notReceived = welfare.notReceived(store.birthYear())
+        val notReceived = welfare.notReceivedForAge(benefitAge())
         if (notReceived.isNotEmpty()) {
             parts.add("받으실 수 있는 혜택 중 ${notReceived.size}건을 아직 받지 않으셨어요.")
         }
@@ -889,7 +944,18 @@ class MainActivity : ComponentActivity() {
                 speakOnly("복지 혜택 화면을 열었습니다. $welfareText")
             }
             "emergency" -> speakOnly("긴급 도움 화면을 열었습니다. 119 버튼이나 보호자 전화 버튼을 눌러 주세요.")
-            "signup" -> speakOnly("회원가입 화면을 열었습니다. 화면을 확인해 주세요.")
+            "signup" -> speakOnly("회원가입 화면을 열었습니다. 이름, 생년월일, 연락처, 아이디, 비밀번호를 넣어 주세요.")
+            "login" -> speakOnly("로그인 화면을 열었습니다. 아이디와 비밀번호를 넣어 주세요.")
+            "profile" -> {
+                val profile = ui.userProfile
+                speakOnly(
+                    if (profile != null) {
+                        "${profile.name}님의 정보 화면입니다. 생년월일은 ${profile.birthSummary()}입니다."
+                    } else {
+                        "아직 로그인하지 않았어요. 로그인하거나 회원가입해 주세요."
+                    }
+                )
+            }
             else -> speakOnly("$label 화면을 열었습니다.")
         }
     }
@@ -902,9 +968,143 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- 저장/설정
 
     fun changeBirthYear(delta: Int) {
+        if (store.currentUser() != null) {
+            announce("생년월일은 내 정보에 등록된 값으로 계산해요. 내 정보에서 확인해 주세요.")
+            return
+        }
         val next = (ui.birthYear + delta).coerceIn(1920, 2010)
         store.saveBirthYear(next)
         refreshSavedData()
+    }
+
+    // --------------------------------------------- 회원가입·로그인 (v0.7.0)
+
+    fun openSignup() {
+        ui.signupError = ""
+        ui.page = "signup"
+        speakOnly("회원가입 화면을 열었습니다. 이름, 생년월일, 연락처, 아이디, 비밀번호를 넣어 주세요.")
+    }
+
+    fun openLogin() {
+        ui.loginError = ""
+        ui.page = "login"
+        speakOnly("로그인 화면을 열었습니다. 아이디와 비밀번호를 넣어 주세요.")
+    }
+
+    fun openProfile() {
+        if (store.currentUser() == null) {
+            openLogin()
+            return
+        }
+        ui.page = "profile"
+        speakOnly("내 정보 화면을 열었습니다.")
+    }
+
+    fun updateSignupName(value: String) {
+        ui.signupName = value
+        ui.signupError = ""
+    }
+
+    /** 생년월일은 숫자만 받아 19550315 → 1955-03-15 처럼 자동으로 하이픈을 넣습니다. */
+    fun updateSignupBirthDate(value: String) {
+        ui.signupBirthDate = AccountInput.formatBirthDate(value)
+        ui.signupError = ""
+    }
+
+    fun updateSignupPhone(value: String) {
+        ui.signupPhone = AccountInput.formatPhone(value)
+        ui.signupError = ""
+    }
+
+    fun updateSignupUserId(value: String) {
+        ui.signupUserId = value.trim()
+        ui.signupError = ""
+    }
+
+    fun updateSignupPassword(value: String) {
+        ui.signupPassword = value
+        ui.signupError = ""
+    }
+
+    fun updateSignupPasswordConfirm(value: String) {
+        ui.signupPasswordConfirm = value
+        ui.signupError = ""
+    }
+
+    fun updateSignupRole(role: String) {
+        ui.signupRole = role
+        ui.signupError = ""
+    }
+
+    fun updateLoginUserId(value: String) {
+        ui.loginUserId = value.trim()
+        ui.loginError = ""
+    }
+
+    fun updateLoginPassword(value: String) {
+        ui.loginPassword = value
+        ui.loginError = ""
+    }
+
+    /** 회원가입 완료 → 바로 로그인되어 홈으로 돌아가고 이름으로 인사합니다. */
+    fun submitSignup() {
+        when (
+            val result = store.signUp(
+                name = ui.signupName,
+                birthDateText = ui.signupBirthDate,
+                phone = ui.signupPhone,
+                userId = ui.signupUserId,
+                password = ui.signupPassword,
+                passwordConfirm = ui.signupPasswordConfirm,
+                role = ui.signupRole
+            )
+        ) {
+            is AuthResult.Failure -> {
+                ui.signupError = result.message
+                announce(result.message)
+            }
+            is AuthResult.Success -> {
+                val profile = result.profile
+                store.saveBirthYear(profile.birthDate.year)
+                ui.signupPassword = ""
+                ui.signupPasswordConfirm = ""
+                ui.signupError = ""
+                refreshSavedData()
+                ui.page = "home"
+                ui.notice = "${profile.name}님, 가입을 환영합니다. 만 ${profile.age()}세 기준으로 혜택을 골라 드릴게요."
+                speakOnly(
+                    "${profile.name}님, 가입을 축하합니다. 만 ${profile.age()}세예요. " +
+                        "받으실 수 있는 혜택을 복지 혜택 화면에서 확인해 보세요."
+                )
+            }
+        }
+    }
+
+    fun submitLogin() {
+        when (val result = store.login(ui.loginUserId, ui.loginPassword)) {
+            is AuthResult.Failure -> {
+                ui.loginError = result.message
+                announce(result.message)
+            }
+            is AuthResult.Success -> {
+                val profile = result.profile
+                ui.loginPassword = ""
+                ui.loginError = ""
+                refreshSavedData()
+                ui.page = "home"
+                ui.notice = "${profile.name}님, 안녕하세요."
+                speakOnly("${profile.name}님, 안녕하세요. 반갑습니다.")
+            }
+        }
+    }
+
+    fun logout() {
+        val name = ui.userProfile?.name.orEmpty()
+        store.logout()
+        refreshSavedData()
+        ui.page = "home"
+        ui.notice = "로그아웃했습니다."
+        speakOnly(if (name.isBlank()) "로그아웃했습니다." else "${name}님, 로그아웃했습니다. 다음에 또 뵙겠습니다.")
     }
 
     fun updateGuardianName(value: String) {
@@ -1121,13 +1321,63 @@ class MainActivity : ComponentActivity() {
             return
         }
         requestAudioThen {
-            val started = VoiceWakeService.start(this)
-            ui.wakeEnabled = started
-            ui.notice = if (started) {
-                "\"길안내\"라고 부르면 앱이 열립니다. 앱을 닫아도 계속 듣습니다."
-            } else {
-                "상시 음성 호출을 켜지 못했어요. 잠시 후 다시 시도해 주세요."
+            // Android 10 이상에서는 "다른 앱 위에 표시" 권한이 있어야 호출어로 앱 화면을 바로 열 수 있습니다.
+            if (!Settings.canDrawOverlays(this)) {
+                pendingWakeStart = true
+                ui.overlayDialogOpen = true
+                ui.notice = "\"길안내\"로 앱을 바로 열려면 '다른 앱 위에 표시' 권한이 필요해요."
+                speakOnly("길안내라고 부르면 앱이 바로 열리도록 하려면 다른 앱 위에 표시 권한을 허용해 주세요. 화면의 안내를 확인해 주세요.")
+                return@requestAudioThen
             }
+            startWakeService()
+        }
+    }
+
+    /** 권한 확인이 끝난 뒤 상시 음성 호출을 켭니다. */
+    private fun startWakeService() {
+        val started = VoiceWakeService.start(this)
+        ui.wakeEnabled = started
+        ui.notice = if (started) {
+            "\"길안내\"라고 부르면 앱이 바로 열립니다. 앱을 닫아도 계속 듣습니다."
+        } else {
+            "상시 음성 호출을 켜지 못했어요. 잠시 후 다시 시도해 주세요."
+        }
+    }
+
+    /** "다른 앱 위에 표시" 설정 화면을 엽니다. 돌아오면 자동으로 권한을 확인합니다. */
+    fun openOverlaySettings() {
+        ui.overlayDialogOpen = false
+        pendingWakeStart = true
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        val opened = runCatching { startActivity(intent) }.isSuccess
+        if (!opened) {
+            val fallback = runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }.isSuccess
+            if (!fallback) {
+                pendingWakeStart = false
+                ui.notice = "설정 화면을 열지 못했어요. 설정 > 앱 > 길안내 > 다른 앱 위에 표시에서 직접 허용해 주세요."
+            }
+        }
+    }
+
+    fun dismissOverlayDialog() {
+        ui.overlayDialogOpen = false
+        pendingWakeStart = false
+        ui.notice = "권한을 허용하지 않으면 \"길안내\"라고 불렀을 때 알림으로 안내합니다."
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!pendingWakeStart) return
+        if (Settings.canDrawOverlays(this)) {
+            pendingWakeStart = false
+            startWakeService()
+        } else {
+            pendingWakeStart = false
+            ui.wakeEnabled = VoiceWakeService.isEnabled(this)
+            ui.notice = "'다른 앱 위에 표시' 권한이 허용되지 않았어요. 지금은 \"길안내\"라고 부르면 알림으로 안내합니다."
         }
     }
 
@@ -1216,22 +1466,45 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 )
                 "signup" -> SignupScreen(
                     ui = ui,
-                    onRoleChange = { ui.signupRole = it },
-                    onBirthYearChange = activity::changeBirthYear,
+                    onRoleChange = activity::updateSignupRole,
+                    onNameChange = activity::updateSignupName,
+                    onBirthDateChange = activity::updateSignupBirthDate,
+                    onPhoneChange = activity::updateSignupPhone,
+                    onUserIdChange = activity::updateSignupUserId,
+                    onPasswordChange = activity::updateSignupPassword,
+                    onPasswordConfirmChange = activity::updateSignupPasswordConfirm,
                     onGuardianName = activity::updateGuardianName,
                     onGuardianPhone = activity::updateGuardianPhone,
                     onSaveGuardian = activity::saveGuardian,
-                    onBack = activity::goHome,
-                    onContinue = { ui.page = "signup_done" }
+                    onSubmit = activity::submitSignup,
+                    onOpenLogin = activity::openLogin,
+                    onBack = activity::goHome
                 )
-                "signup_done" -> SignupDoneScreen(ui = ui, onBack = { ui.page = "signup" }, onHome = activity::goHome)
+                "login" -> LoginScreen(
+                    ui = ui,
+                    onUserIdChange = activity::updateLoginUserId,
+                    onPasswordChange = activity::updateLoginPassword,
+                    onSubmit = activity::submitLogin,
+                    onOpenSignup = activity::openSignup,
+                    onBack = activity::goHome
+                )
+                "profile" -> ProfileScreen(
+                    ui = ui,
+                    onOpenSignup = activity::openSignup,
+                    onOpenLogin = activity::openLogin,
+                    onLogout = activity::logout,
+                    onBack = activity::goHome
+                )
                 else -> HomeScreen(
                     ui = ui,
                     onVoiceStart = { activity.startVoiceSession() },
                     onWakeToggle = activity::toggleWake,
                     onFeature = { key -> activity.openPage(key, key) },
                     onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "병원", TravelMode.TRANSIT) },
-                    onSignup = { ui.page = "signup" },
+                    onSignup = activity::openSignup,
+                    onLogin = activity::openLogin,
+                    onProfile = activity::openProfile,
+                    onLogout = activity::logout,
                     onFamilyLinkToggle = activity::toggleFamilyVitalsLink,
                     onChangeMapApp = activity::openMapAppPicker
                 )
@@ -1262,6 +1535,13 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onPhoneChange = { ui.dialogGuardianPhone = it },
                     onConfirm = activity::saveGuardianAndNotify,
                     onDismiss = activity::dismissGuardianDialog
+                )
+            }
+
+            if (ui.overlayDialogOpen) {
+                OverlayPermissionDialog(
+                    onOpenSettings = activity::openOverlaySettings,
+                    onDismiss = activity::dismissOverlayDialog
                 )
             }
         }
@@ -1331,6 +1611,9 @@ private fun HomeScreen(
     onFeature: (String) -> Unit,
     onHospitalRoute: () -> Unit,
     onSignup: () -> Unit,
+    onLogin: () -> Unit,
+    onProfile: () -> Unit,
+    onLogout: () -> Unit,
     onFamilyLinkToggle: (Boolean) -> Unit,
     onChangeMapApp: () -> Unit
 ) {
@@ -1343,9 +1626,58 @@ private fun HomeScreen(
     ) {
         Text("길안내", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Green)
         Spacer(Modifier.height(14.dp))
-        Text("안녕하세요!", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Text("무엇을 도와드릴까요?", fontSize = 20.sp, color = Ink)
+
+        // 로그인한 사용자에게는 이름으로, 로그인 전에는 가입 안내로 인사합니다.
+        val profile = ui.userProfile
+        Text(
+            if (profile != null) "${profile.name}님, 안녕하세요" else "안녕하세요!",
+            fontSize = 28.sp,
+            fontWeight = FontWeight.Bold,
+            color = Ink
+        )
+        Text(
+            if (profile != null) "만 ${profile.age()}세 · ${profile.role}" else "무엇을 도와드릴까요?",
+            fontSize = 20.sp,
+            color = Ink
+        )
         Spacer(Modifier.height(10.dp))
+
+        // 내 정보 · 로그인 · 회원가입
+        if (profile == null) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = onLogin, modifier = Modifier.weight(1f).height(52.dp)) {
+                    Text("로그인", fontSize = 18.sp)
+                }
+                OutlinedButton(onClick = onSignup, modifier = Modifier.weight(1f).height(52.dp)) {
+                    Text("회원가입", fontSize = 18.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (ui.hasAccount) "가입한 아이디로 로그인해 주세요" else "회원가입하면 생년월일로 만 나이 혜택을 골라 드려요",
+                fontSize = 14.sp,
+                color = Color.Gray
+            )
+            Spacer(Modifier.height(10.dp))
+        } else {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onProfile, modifier = Modifier.weight(1f).height(50.dp)) {
+                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("내 정보", fontSize = 17.sp)
+                }
+                OutlinedButton(onClick = onLogout, modifier = Modifier.weight(1f).height(50.dp)) {
+                    Text("로그아웃", fontSize = 17.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "${profile.birthSummary()} 기준으로 혜택을 골라 드려요",
+                fontSize = 14.sp,
+                color = Color.Gray
+            )
+            Spacer(Modifier.height(10.dp))
+        }
 
         // 선호 지도 앱 (한눈에 보고 바꿀 수 있는 작은 버튼)
         OutlinedButton(
@@ -1597,12 +1929,19 @@ private fun HomeScreen(
         }
 
         Spacer(Modifier.height(6.dp))
-        Button(onClick = onSignup, modifier = Modifier.fillMaxWidth().height(58.dp)) {
-            Text("회원가입 시작하기", fontSize = 20.sp)
+        if (profile == null) {
+            OutlinedButton(onClick = onSignup, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                Text("회원가입하고 시작하기", fontSize = 19.sp)
+            }
+        } else {
+            Button(onClick = onProfile, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                Text("내 정보 보기", fontSize = 18.sp)
+            }
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            "${ui.birthYear}년생 · 만 ${ui.age}세 기준으로 혜택을 골라 드려요",
+            if (profile != null) "${profile.birthSummary()} · ${profile.phone}"
+            else "로그인하면 생년월일로 나이에 맞는 혜택을 골라 드려요",
             fontSize = 14.sp,
             color = Color.Gray
         )
@@ -2500,7 +2839,13 @@ private fun BenefitsScreen(
             colors = CardDefaults.cardColors(containerColor = Pale)
         ) {
             Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("${ui.birthYear}년생 · 만 ${ui.age}세", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Green)
+                val profile = ui.userProfile
+                Text(
+                    if (profile != null) "${profile.birthSummary()}" else "${ui.birthYear}년생 · 만 ${ui.age}세",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Green
+                )
                 Text(
                     "받을 수 있는 혜택 ${ui.benefits.size}건 · 수령 완료 ${ui.receivedCount}건",
                     fontSize = 15.sp,
@@ -2512,19 +2857,33 @@ private fun BenefitsScreen(
                     color = Color.Gray
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("출생연도", fontSize = 15.sp, color = Ink)
-                    OutlinedButton(
-                        onClick = { onBirthYearChange(-1) },
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)
-                    ) { Text("−", fontSize = 18.sp) }
-                    Text("${ui.birthYear}", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-                    OutlinedButton(
-                        onClick = { onBirthYearChange(1) },
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)
-                    ) { Text("+", fontSize = 18.sp) }
+                if (profile != null) {
+                    // 생년월일은 내 정보에서 등록한 값으로 계산합니다.
+                    Text(
+                        "${profile.name}님의 생년월일로 만 나이를 계산했어요. 바꾸려면 내 정보를 확인해 주세요.",
+                        fontSize = 14.sp,
+                        color = Color.DarkGray
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("출생연도", fontSize = 15.sp, color = Ink)
+                        OutlinedButton(
+                            onClick = { onBirthYearChange(-1) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)
+                        ) { Text("−", fontSize = 18.sp) }
+                        Text("${ui.birthYear}", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        OutlinedButton(
+                            onClick = { onBirthYearChange(1) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)
+                        ) { Text("+", fontSize = 18.sp) }
+                    }
+                    Text(
+                        "회원가입하면 생년월일로 만 나이를 정확히 계산해 드려요",
+                        fontSize = 13.sp,
+                        color = Color.Gray
+                    )
                 }
             }
         }
@@ -2691,53 +3050,143 @@ private fun EmergencyScreen(
 private fun SignupScreen(
     ui: GilannaeUiState,
     onRoleChange: (String) -> Unit,
-    onBirthYearChange: (Int) -> Unit,
+    onNameChange: (String) -> Unit,
+    onBirthDateChange: (String) -> Unit,
+    onPhoneChange: (String) -> Unit,
+    onUserIdChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onPasswordConfirmChange: (String) -> Unit,
     onGuardianName: (String) -> Unit,
     onGuardianPhone: (String) -> Unit,
     onSaveGuardian: () -> Unit,
-    onBack: () -> Unit,
-    onContinue: () -> Unit
+    onSubmit: () -> Unit,
+    onOpenLogin: () -> Unit,
+    onBack: () -> Unit
 ) {
+    var showPassword by remember { mutableStateOf(false) }
+
     ScreenColumn(title = "회원가입", onBack = onBack) {
         Text("누가 가입하시나요?", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
         Spacer(Modifier.height(8.dp))
-        Row(
-            Modifier.fillMaxWidth().clickable { onRoleChange("parent") }.padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            RadioButton(selected = ui.signupRole == "parent", onClick = { onRoleChange("parent") })
-            Text("부모님 본인이 가입합니다", fontSize = 18.sp, color = Ink)
-        }
-        Row(
-            Modifier.fillMaxWidth().clickable { onRoleChange("child") }.padding(vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            RadioButton(selected = ui.signupRole == "child", onClick = { onRoleChange("child") })
-            Text("자녀가 부모님 가입을 도와드립니다", fontSize = 18.sp, color = Ink)
+        UserProfile.ROLES.forEach { role ->
+            Row(
+                Modifier.fillMaxWidth().clickable { onRoleChange(role) }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                RadioButton(selected = ui.signupRole == role, onClick = { onRoleChange(role) })
+                Text(
+                    if (role == UserProfile.ROLE_SENIOR) "어르신 본인이 가입합니다" else "자녀(보호자)가 가입합니다",
+                    fontSize = 18.sp,
+                    color = Ink
+                )
+            }
         }
 
-        Spacer(Modifier.height(18.dp))
-        Text("출생연도", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(14.dp))
+        Text("이름", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = ui.signupName,
+            onValueChange = onNameChange,
+            label = { Text("이름 (예: 김영수)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(14.dp))
+        Text("생년월일", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
         Text("나이에 맞는 복지 혜택을 골라 드려요", fontSize = 14.sp, color = Color.Gray)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = ui.signupBirthDate,
+            onValueChange = onBirthDateChange,
+            label = { Text("생년월일 (예: 1955-03-15)") },
+            placeholder = { Text("19550315") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text("숫자 8자리만 넣어도 하이픈을 자동으로 넣어 드려요", fontSize = 13.sp, color = Color.Gray)
+
+        Spacer(Modifier.height(14.dp))
+        Text("연락처", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = ui.signupPhone,
+            onValueChange = onPhoneChange,
+            label = { Text("휴대폰 번호 (예: 010-1234-5678)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(14.dp))
+        Text("아이디", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = ui.signupUserId,
+            onValueChange = onUserIdChange,
+            label = { Text("아이디 (영문·숫자 4자 이상)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(14.dp))
+        Text("비밀번호", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = ui.signupPassword,
+            onValueChange = onPasswordChange,
+            label = { Text("비밀번호 (4자 이상)") },
+            singleLine = true,
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
         Spacer(Modifier.height(8.dp))
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = { onBirthYearChange(-1) },
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp)
-            ) { Text("−", fontSize = 20.sp) }
-            Text("${ui.birthYear}년생 · 만 ${ui.age}세", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Green)
-            OutlinedButton(
-                onClick = { onBirthYearChange(1) },
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp)
-            ) { Text("+", fontSize = 20.sp) }
+        OutlinedTextField(
+            value = ui.signupPasswordConfirm,
+            onValueChange = onPasswordConfirmChange,
+            label = { Text("비밀번호 확인") },
+            singleLine = true,
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
+        TextButton(onClick = { showPassword = !showPassword }, contentPadding = PaddingValues(0.dp)) {
+            Text(if (showPassword) "비밀번호 숨기기" else "비밀번호 보기", fontSize = 14.sp, color = Green)
         }
 
-        Spacer(Modifier.height(18.dp))
-        Text("자녀(보호자) 연락처", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Text("미수령 혜택을 자녀에게 대신 신청해 달라고 알릴 때 써요", fontSize = 14.sp, color = Color.Gray)
+        if (ui.signupError.isNotBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Text(
+                    ui.signupError,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Red,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = onSubmit, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Text("가입하고 시작하기", fontSize = 20.sp)
+        }
         Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onOpenLogin, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("이미 가입했어요 · 로그인", fontSize = 17.sp)
+        }
+
+        Spacer(Modifier.height(20.dp))
+        Text("자녀(보호자) 연락처 (선택)", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("미수령 혜택을 자녀에게 대신 신청해 달라고 알릴 때 써요", fontSize = 14.sp, color = Color.Gray)
+        Spacer(Modifier.height(4.dp))
         OutlinedTextField(
             value = ui.guardianName,
             onValueChange = onGuardianName,
@@ -2764,50 +3213,227 @@ private fun SignupScreen(
                 Text("개인정보 보호", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Green)
                 Spacer(Modifier.height(6.dp))
                 Text(
+                    "비밀번호는 원문 대신 암호화한 값(SHA-256)으로만 이 기기에 저장하고, 밖으로 보내지 않습니다.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
                     "부모님 계정은 부모님 본인 소유입니다. 가족 일정과 건강정보는 부모님 동의 후 공유합니다.",
                     fontSize = 15.sp,
                     color = Ink
                 )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "휴대폰 본인인증(문자 인증)은 다음 업데이트에서 연결할 예정이에요. 지금은 이 기기에만 계정이 저장됩니다.",
+                    fontSize = 14.sp,
+                    color = Color.DarkGray
+                )
             }
-        }
-
-        Spacer(Modifier.height(18.dp))
-        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(58.dp)) {
-            Text("다음 단계", fontSize = 20.sp)
         }
     }
 }
 
 @Composable
-private fun SignupDoneScreen(ui: GilannaeUiState, onBack: () -> Unit, onHome: () -> Unit) {
-    ScreenColumn(title = "회원가입", onBack = onHome) {
-        Spacer(Modifier.height(10.dp))
-        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Green, modifier = Modifier.size(56.dp))
-        Spacer(Modifier.height(10.dp))
-        Text("가입 정보를 확인해 주세요", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Spacer(Modifier.height(8.dp))
-        Text("역할: ${if (ui.signupRole == "parent") "부모님 본인" else "자녀 대리 가입"}", fontSize = 17.sp, color = Ink)
-        Text("출생연도: ${ui.birthYear}년생 (만 ${ui.age}세)", fontSize = 17.sp, color = Ink)
-        Text(
-            "자녀 연락처: ${if (ui.guardianSaved) "${ui.guardianName} ${ui.guardianPhone}" else "미등록"}",
-            fontSize = 17.sp,
-            color = Ink
-        )
+private fun LoginScreen(
+    ui: GilannaeUiState,
+    onUserIdChange: (String) -> Unit,
+    onPasswordChange: (String) -> Unit,
+    onSubmit: () -> Unit,
+    onOpenSignup: () -> Unit,
+    onBack: () -> Unit
+) {
+    var showPassword by remember { mutableStateOf(false) }
+
+    ScreenColumn(title = "로그인", onBack = onBack) {
+        Text("가입한 아이디와 비밀번호를 넣어 주세요", fontSize = 18.sp, color = Ink)
         Spacer(Modifier.height(14.dp))
-        Text(
-            "휴대폰 인증과 계정 생성은 다음 개발 단계에서 연결됩니다. 지금은 혜택·병원·복용약 정보가 이 기기에 저장됩니다.",
-            fontSize = 15.sp,
-            color = Color.DarkGray
+
+        OutlinedTextField(
+            value = ui.loginUserId,
+            onValueChange = onUserIdChange,
+            label = { Text("아이디") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(18.dp))
-        Button(onClick = onHome, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-            Text("홈으로", fontSize = 18.sp)
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = ui.loginPassword,
+            onValueChange = onPasswordChange,
+            label = { Text("비밀번호") },
+            singleLine = true,
+            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            modifier = Modifier.fillMaxWidth()
+        )
+        TextButton(onClick = { showPassword = !showPassword }, contentPadding = PaddingValues(0.dp)) {
+            Text(if (showPassword) "비밀번호 숨기기" else "비밀번호 보기", fontSize = 14.sp, color = Green)
+        }
+
+        if (ui.loginError.isNotBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Text(
+                    ui.loginError,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Red,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = onSubmit, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Text("로그인", fontSize = 20.sp)
         }
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth().height(52.dp)) {
-            Text("이전 화면", fontSize = 16.sp)
+        OutlinedButton(onClick = onOpenSignup, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("처음이신가요? 회원가입", fontSize = 17.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            if (ui.hasAccount) "이 기기에 가입한 계정으로 로그인합니다." else "아직 가입한 계정이 없어요. 회원가입을 먼저 해 주세요.",
+            fontSize = 14.sp,
+            color = Color.Gray
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "휴대폰 본인인증은 다음 업데이트에서 연결됩니다.",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
+    }
+}
+
+@Composable
+private fun ProfileScreen(
+    ui: GilannaeUiState,
+    onOpenSignup: () -> Unit,
+    onOpenLogin: () -> Unit,
+    onLogout: () -> Unit,
+    onBack: () -> Unit
+) {
+    ScreenColumn(title = "내 정보", onBack = onBack) {
+        val profile = ui.userProfile
+        if (profile == null) {
+            Text("아직 로그인하지 않았어요.", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+            Spacer(Modifier.height(10.dp))
+            Button(onClick = onOpenLogin, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                Text("로그인", fontSize = 19.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = onOpenSignup, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                Text("회원가입", fontSize = 18.sp)
+            }
+            return@ScreenColumn
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                Text("${profile.name}님", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(profile.role, fontSize = 16.sp, color = Ink)
+                Spacer(Modifier.height(10.dp))
+                InfoRow("생년월일", "${profile.birthDateText()} (만 ${profile.age()}세)")
+                InfoRow("연락처", profile.phone)
+                InfoRow("아이디", profile.userId)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("혜택 기준 나이", fontSize = 15.sp, color = Color.Gray)
+                Text("만 ${profile.age()}세", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text(
+                    "생년월일로 계산한 나이예요. 복지 혜택 화면에서 이 나이 기준으로 받을 수 있는 혜택을 보여 드립니다.",
+                    fontSize = 14.sp,
+                    color = Color.DarkGray
+                )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+
+        Text(
+            "비밀번호는 암호화한 값(SHA-256)으로 이 기기에만 저장되며 화면에 보여 주지 않습니다.",
+            fontSize = 14.sp,
+            color = Color.Gray
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "휴대폰 본인인증 연동은 다음 업데이트에서 연결할 예정이에요.",
+            fontSize = 14.sp,
+            color = Color.Gray
+        )
+        Spacer(Modifier.height(16.dp))
+
+        Button(onClick = onBack, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Text("홈으로", fontSize = 19.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("로그아웃", fontSize = 17.sp)
         }
     }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(label, fontSize = 15.sp, color = Color.Gray, modifier = Modifier.width(78.dp))
+        Text(value, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+    }
+}
+
+@Composable
+private fun OverlayPermissionDialog(onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("앱을 바로 열려면 권한이 필요해요", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column {
+                Text(
+                    "\"길안내\"라고 부르면 잠금 화면이나 다른 앱 위에서도 길안내 앱이 바로 열리게 하려면 " +
+                        "'다른 앱 위에 표시' 권한이 필요해요.",
+                    fontSize = 16.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "허용하지 않으면 알림으로 알려 드립니다. 알림을 눌러도 앱이 열립니다.",
+                    fontSize = 15.sp,
+                    color = Color.DarkGray
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "설정 화면에서 '길안내'를 찾아 '허용'으로 바꿔 주세요.",
+                    fontSize = 15.sp,
+                    color = Color.DarkGray
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onOpenSettings) { Text("권한 설정하러 가기", fontSize = 17.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("나중에", fontSize = 16.sp) }
+        }
+    )
 }
 
 @Composable

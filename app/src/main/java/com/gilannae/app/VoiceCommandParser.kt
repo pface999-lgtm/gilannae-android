@@ -78,6 +78,8 @@ object VoiceCommandParser {
         MenuEntry(listOf("건강", "혈압", "맥박", "워치", "스마트링", "심박", "걸음", "운동"), "health", "건강관리"),
         MenuEntry(listOf("복지", "혜택", "지원금", "수당", "바우처"), "benefits", "복지 혜택"),
         MenuEntry(listOf("긴급", "응급", "119", "구급", "도움", "도와"), "emergency", "긴급 도움"),
+        MenuEntry(listOf("로그인", "로그 온", "로그온"), "login", "로그인"),
+        MenuEntry(listOf("내 정보", "내정보", "마이페이지", "내 계정", "내계정"), "profile", "내 정보"),
         MenuEntry(listOf("회원가입", "가입", "등록"), "signup", "회원가입")
     )
 

@@ -177,10 +177,19 @@ class WelfareRepository(context: Context) {
     fun ageOf(birthYear: Int, today: LocalDate = LocalDate.now()): Int =
         Period.between(LocalDate.of(birthYear, 1, 1), today).years
 
-    fun benefitsFor(birthYear: Int, today: LocalDate = LocalDate.now()): List<WelfareBenefit> {
-        val age = ageOf(birthYear, today)
-        return ALL.filter { age >= it.minAge }.sortedBy { it.minAge }
-    }
+    /**
+     * 생년월일로 만 나이를 계산합니다. (v0.7.0 회원가입 생년월일 기준)
+     * 생일이 지나야 한 살 더 먹습니다.
+     */
+    fun ageOfBirthDate(birthDate: LocalDate, today: LocalDate = LocalDate.now()): Int =
+        Period.between(birthDate, today).years
+
+    fun benefitsFor(birthYear: Int, today: LocalDate = LocalDate.now()): List<WelfareBenefit> =
+        benefitsForAge(ageOf(birthYear, today))
+
+    /** 만 나이로 받을 수 있는 혜택 목록 */
+    fun benefitsForAge(age: Int): List<WelfareBenefit> =
+        ALL.filter { age >= it.minAge }.sortedBy { it.minAge }
 
     fun statusOf(benefitId: String): BenefitStatus {
         val raw = prefs.getString(KEY_STATUS, null) ?: return BenefitStatus.NOT_RECEIVED
@@ -196,8 +205,14 @@ class WelfareRepository(context: Context) {
     }
 
     fun notReceived(birthYear: Int, today: LocalDate = LocalDate.now()): List<WelfareBenefit> =
-        benefitsFor(birthYear, today).filter { statusOf(it.id) == BenefitStatus.NOT_RECEIVED }
+        notReceivedForAge(ageOf(birthYear, today))
+
+    fun notReceivedForAge(age: Int): List<WelfareBenefit> =
+        benefitsForAge(age).filter { statusOf(it.id) == BenefitStatus.NOT_RECEIVED }
 
     fun receivedCount(birthYear: Int, today: LocalDate = LocalDate.now()): Int =
         benefitsFor(birthYear, today).count { statusOf(it.id) == BenefitStatus.RECEIVED }
+
+    fun receivedCountForAge(age: Int): Int =
+        benefitsForAge(age).count { statusOf(it.id) == BenefitStatus.RECEIVED }
 }

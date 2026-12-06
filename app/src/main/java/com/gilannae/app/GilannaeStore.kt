@@ -4,8 +4,10 @@ import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.Period
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 
@@ -103,6 +105,98 @@ fun vitalTimeText(now: LocalDateTime = LocalDateTime.now()): String =
     now.format(DateTimeFormatter.ofPattern("M월 d일 a h:mm", java.util.Locale.KOREAN))
 
 /**
+ * 가입한 사용자 한 명.
+ * - birthDate: 생년월일 (만 나이를 정확히 계산하는 기준)
+ * - phone: 연락처
+ * - userId: 로그인 아이디
+ * - passwordHash: 비밀번호 SHA-256 해시 (원문은 저장하지 않습니다)
+ * - role: "어르신" 또는 "자녀/보호자"
+ */
+data class UserProfile(
+    val name: String,
+    val birthDate: LocalDate,
+    val phone: String,
+    val userId: String,
+    val passwordHash: String,
+    val role: String
+) {
+    /** 만 나이. 생일이 지나야 한 살 더 먹습니다. */
+    fun age(today: LocalDate = LocalDate.now()): Int = Period.between(birthDate, today).years
+
+    fun birthDateText(): String = birthDate.format(DateTimeFormatter.ISO_LOCAL_DATE)
+
+    /** 화면용: 1955년 3월 15일생 · 만 71세 */
+    fun birthSummary(today: LocalDate = LocalDate.now()): String =
+        "${birthDate.year}년 ${birthDate.monthValue}월 ${birthDate.dayOfMonth}일생 · 만 ${age(today)}세"
+
+    val isSenior: Boolean get() = role == ROLE_SENIOR
+
+    companion object {
+        const val ROLE_SENIOR = "어르신"
+        const val ROLE_GUARDIAN = "자녀/보호자"
+        val ROLES = listOf(ROLE_SENIOR, ROLE_GUARDIAN)
+    }
+}
+
+/** 회원가입·로그인 결과 */
+sealed class AuthResult {
+    data class Success(val profile: UserProfile) : AuthResult()
+    data class Failure(val message: String) : AuthResult()
+}
+
+/**
+ * 입력값을 화면에서 쓰기 좋게 다듬는 도우미들.
+ * 생년월일은 숫자 8자리를 넣으면 YYYY-MM-DD 로 자동으로 하이픈을 넣어 줍니다.
+ */
+object AccountInput {
+
+    /** 숫자만 남기고 8자리까지만 (생년월일) */
+    fun birthDateDigits(raw: String): String = raw.filter { it.isDigit() }.take(8)
+
+    /** 19550315 → 1955-03-15 처럼 입력하는 동안 자동으로 하이픈을 넣습니다. */
+    fun formatBirthDate(raw: String): String {
+        val digits = birthDateDigits(raw)
+        return buildString {
+            append(digits.take(4))
+            if (digits.length > 4) append('-').append(digits.substring(4, minOf(6, digits.length)))
+            if (digits.length > 6) append('-').append(digits.substring(6))
+        }
+    }
+
+    /** "1955-03-15" 또는 "19550315" 를 날짜로. 형식이 틀리면 null. */
+    fun parseBirthDate(raw: String): LocalDate? {
+        val text = raw.trim()
+        val formatter = DateTimeFormatter.ISO_LOCAL_DATE
+        val parsed = if (text.length == 8 && text.all { it.isDigit() }) {
+            runCatching { LocalDate.parse("${text.substring(0, 4)}-${text.substring(4, 6)}-${text.substring(6)}") }
+        } else {
+            runCatching { LocalDate.parse(text, formatter) }
+        }
+        return parsed.getOrNull()
+    }
+
+    /** 숫자만 남기고 11자리까지 (연락처) */
+    fun phoneDigits(raw: String): String = raw.filter { it.isDigit() }.take(11)
+
+    /** 01012345678 → 010-1234-5678 */
+    fun formatPhone(raw: String): String {
+        val digits = phoneDigits(raw)
+        return when {
+            digits.length == 11 -> "${digits.substring(0, 3)}-${digits.substring(3, 7)}-${digits.substring(7)}"
+            digits.length == 10 -> "${digits.substring(0, 3)}-${digits.substring(3, 6)}-${digits.substring(6)}"
+            else -> digits
+        }
+    }
+}
+
+/** 비밀번호는 원문 대신 SHA-256 해시로만 저장합니다. (아이디를 섞어 같은 비밀번호도 다르게 보이게) */
+fun hashPassword(userId: String, password: String): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val bytes = digest.digest("gilannae|${userId.trim().lowercase()}|$password".toByteArray(Charsets.UTF_8))
+    return bytes.joinToString("") { "%02x".format(it) }
+}
+
+/**
  * 자주 가는 병원, 복용약, 워치·스마트링 혈압·맥박 기록을 SharedPreferences 에 저장합니다.
  * (서버 없이 기기에만 저장. 회원가입·가족 공유는 다음 단계에서 연결)
  */
@@ -114,13 +208,25 @@ class GilannaeStore(context: Context) {
     companion object {
         private const val KEY_HOSPITAL = "favorite_hospital"
         private const val KEY_MEDICATIONS = "medications"
-        private const val KEY_SEEDED = "sample_seeded"
         private const val KEY_BIRTH_YEAR = "birth_year"
         private const val KEY_VITALS = "vital_records"
-        private const val KEY_VITALS_SEEDED = "vitals_seeded"
         private const val KEY_FAMILY_VITALS_LINKED = "family_vitals_linked"
         private const val KEY_PREFERRED_MAP = "preferred_map_app"
         private const val KEY_CUSTOM_TAGO_KEY = "custom_tago_key"
+
+        // ---- 회원가입·로그인 (v0.7.0)
+        private const val KEY_USERS = "user_profiles"
+        private const val KEY_CURRENT_USER = "current_user_id"
+
+        // ---- v0.3~v0.6 예시 데이터 정리 (v0.7.0 최초 실행 1회)
+        private const val KEY_SAMPLE_WIPED_070 = "sample_wiped_070"
+        private const val LEGACY_KEY_SAMPLE_SEEDED = "sample_seeded"
+        private const val LEGACY_KEY_VITALS_SEEDED = "vitals_seeded"
+
+        /** v0.3~v0.6 이 처음 실행 때 넣던 예시 약·측정값 */
+        private const val SAMPLE_MED_NAME = "혈압약"
+        private const val SAMPLE_MED_DAYS = 30
+        private val SAMPLE_VITAL_IDS = listOf("sample-watch", "sample-ring")
 
         /** 기기에 보관하는 최근 측정 기록 수 */
         const val MAX_VITALS = 30
@@ -128,8 +234,145 @@ class GilannaeStore(context: Context) {
         /** 약 떨어지기 며칠 전부터 안내할지 */
         const val REMIND_BEFORE_DAYS = 3
 
-        /** 예시 가입자 출생연도 (1958년생 → 화면에서 바꿀 수 있습니다) */
+        /** 로그인 전 화면에서만 쓰는 기본 출생연도 */
         const val DEFAULT_BIRTH_YEAR = 1958
+
+        /** 아이디·비밀번호 길이 기준 */
+        const val MIN_USER_ID_LENGTH = 4
+        const val MAX_USER_ID_LENGTH = 20
+        const val MIN_PASSWORD_LENGTH = 4
+    }
+
+    // ------------------------------------------------------- 회원가입·로그인
+
+    /** 이 기기에 가입된 계정 전체 */
+    fun users(): List<UserProfile> {
+        val raw = prefs.getString(KEY_USERS, null) ?: return emptyList()
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val result = mutableListOf<UserProfile>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val userId = item.optString("userId").trim()
+            val name = item.optString("name").trim()
+            val birthDate = AccountInput.parseBirthDate(item.optString("birthDate"))
+            if (userId.isEmpty() || name.isEmpty() || birthDate == null) continue
+            result.add(
+                UserProfile(
+                    name = name,
+                    birthDate = birthDate,
+                    phone = item.optString("phone"),
+                    userId = userId,
+                    passwordHash = item.optString("passwordHash"),
+                    role = item.optString("role", UserProfile.ROLE_SENIOR)
+                )
+            )
+        }
+        return result
+    }
+
+    /** 지금 로그인한 사용자. 로그아웃 상태이거나 계정이 없으면 null. */
+    fun currentUser(): UserProfile? {
+        val id = prefs.getString(KEY_CURRENT_USER, null)?.trim().orEmpty()
+        if (id.isEmpty()) return null
+        return users().firstOrNull { it.userId.equals(id, ignoreCase = true) }
+    }
+
+    fun hasAccount(): Boolean = users().isNotEmpty()
+
+    /**
+     * 회원가입. 빈 칸·형식·중복 아이디를 모두 확인하고, 통과하면 바로 로그인 상태로 만듭니다.
+     * (휴대폰 본인인증은 다음 단계에서 붙일 자리입니다.)
+     */
+    fun signUp(
+        name: String,
+        birthDateText: String,
+        phone: String,
+        userId: String,
+        password: String,
+        passwordConfirm: String,
+        role: String
+    ): AuthResult {
+        val cleanedName = name.trim()
+        val cleanedId = userId.trim()
+        val cleanedPhone = AccountInput.phoneDigits(phone)
+        val cleanedRole = if (role == UserProfile.ROLE_GUARDIAN) UserProfile.ROLE_GUARDIAN else UserProfile.ROLE_SENIOR
+
+        if (cleanedName.isEmpty()) return AuthResult.Failure("이름을 입력해 주세요.")
+        if (cleanedName.length < 2) return AuthResult.Failure("이름을 두 글자 이상 입력해 주세요.")
+
+        val birthDate = AccountInput.parseBirthDate(birthDateText)
+            ?: return AuthResult.Failure("생년월일을 8자리로 입력해 주세요. 예: 1955-03-15 또는 19550315")
+        val today = LocalDate.now()
+        if (birthDate.isAfter(today)) return AuthResult.Failure("생년월일이 오늘보다 뒤일 수 없어요. 다시 확인해 주세요.")
+        if (birthDate.year < 1900) return AuthResult.Failure("생년월일을 다시 확인해 주세요. 1900년 이후로 입력해 주세요.")
+        if (Period.between(birthDate, today).years > 120) return AuthResult.Failure("생년월일을 다시 확인해 주세요.")
+
+        if (cleanedPhone.isEmpty()) return AuthResult.Failure("연락처를 입력해 주세요.")
+        if (cleanedPhone.length < 9 || cleanedPhone.length > 11 || !cleanedPhone.startsWith("0")) {
+            return AuthResult.Failure("연락처를 다시 확인해 주세요. 예: 010-1234-5678")
+        }
+
+        if (cleanedId.isEmpty()) return AuthResult.Failure("아이디를 입력해 주세요.")
+        if (cleanedId.length < MIN_USER_ID_LENGTH || cleanedId.length > MAX_USER_ID_LENGTH) {
+            return AuthResult.Failure("아이디는 ${MIN_USER_ID_LENGTH}~${MAX_USER_ID_LENGTH}자로 입력해 주세요.")
+        }
+        if (!cleanedId.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '-' }) {
+            return AuthResult.Failure("아이디는 영문·숫자·_ . - 만 쓸 수 있어요.")
+        }
+        if (users().any { it.userId.equals(cleanedId, ignoreCase = true) }) {
+            return AuthResult.Failure("이미 가입된 아이디예요. 다른 아이디를 입력하거나 로그인해 주세요.")
+        }
+
+        if (password.isEmpty()) return AuthResult.Failure("비밀번호를 입력해 주세요.")
+        if (password.length < MIN_PASSWORD_LENGTH) {
+            return AuthResult.Failure("비밀번호는 ${MIN_PASSWORD_LENGTH}자 이상으로 정해 주세요.")
+        }
+        if (password != passwordConfirm) return AuthResult.Failure("비밀번호와 비밀번호 확인이 서로 달라요.")
+
+        val profile = UserProfile(
+            name = cleanedName,
+            birthDate = birthDate,
+            phone = AccountInput.formatPhone(cleanedPhone),
+            userId = cleanedId,
+            passwordHash = hashPassword(cleanedId, password),
+            role = cleanedRole
+        )
+        writeUsers(users() + profile)
+        prefs.edit().putString(KEY_CURRENT_USER, profile.userId).apply()
+        return AuthResult.Success(profile)
+    }
+
+    /** 아이디·비밀번호 로그인. 아이디는 대소문자를 가리지 않습니다. */
+    fun login(userId: String, password: String): AuthResult {
+        val cleanedId = userId.trim()
+        if (cleanedId.isEmpty()) return AuthResult.Failure("아이디를 입력해 주세요.")
+        if (password.isEmpty()) return AuthResult.Failure("비밀번호를 입력해 주세요.")
+        val profile = users().firstOrNull { it.userId.equals(cleanedId, ignoreCase = true) }
+            ?: return AuthResult.Failure("가입된 아이디가 아니에요. 회원가입을 먼저 해 주세요.")
+        if (profile.passwordHash != hashPassword(profile.userId, password)) {
+            return AuthResult.Failure("비밀번호가 맞지 않아요. 다시 입력해 주세요.")
+        }
+        prefs.edit().putString(KEY_CURRENT_USER, profile.userId).apply()
+        return AuthResult.Success(profile)
+    }
+
+    fun logout() {
+        prefs.edit().remove(KEY_CURRENT_USER).apply()
+    }
+
+    private fun writeUsers(list: List<UserProfile>) {
+        val array = JSONArray()
+        for (profile in list) {
+            val item = JSONObject()
+            item.put("name", profile.name)
+            item.put("birthDate", profile.birthDateText())
+            item.put("phone", profile.phone)
+            item.put("userId", profile.userId)
+            item.put("passwordHash", profile.passwordHash)
+            item.put("role", profile.role)
+            array.put(item)
+        }
+        prefs.edit().putString(KEY_USERS, array.toString()).apply()
     }
 
     // ------------------------------------------------------------ 가입자 정보
@@ -216,14 +459,40 @@ class GilannaeStore(context: Context) {
             .filter { it.daysLeft(today) <= REMIND_BEFORE_DAYS }
             .sortedBy { it.daysLeft(today) }
 
-    /** 앱을 처음 켰을 때 바로 확인할 수 있도록 만료 2일 전 약 1건을 한 번만 넣습니다. */
-    fun seedSampleMedicationIfNeeded(today: LocalDate = LocalDate.now()) {
-        if (prefs.getBoolean(KEY_SEEDED, false)) return
-        if (medications().isEmpty()) {
-            // 만료까지 2일 남은 샘플: 30일치를 28일 전에 처방받은 것으로 계산
-            saveMedication(Medication(name = "혈압약", prescribedDate = today.minusDays(28), daysSupply = 30))
+    /**
+     * v0.7.0 최초 실행 때 한 번만 부릅니다.
+     *
+     * v0.3~v0.6 은 앱을 처음 켜면 보여 주기용 예시 데이터(혈압약 1건, 워치·스마트링 측정 2건)를
+     * 자동으로 넣었습니다. 이제는 예시를 넣지 않고 사용자가 직접 등록하므로,
+     * 예전에 들어간 예시만 골라 지워 아무 데이터도 없는 상태에서 시작하게 합니다.
+     * - 사용자가 직접 등록·측정한 값은 그대로 둡니다.
+     *   (측정값은 id 가 "sample-watch" / "sample-ring" 인 것만, 약은 예시 그대로인 1건만 지웁니다.)
+     */
+    fun wipeLegacySampleDataIfNeeded() {
+        if (prefs.getBoolean(KEY_SAMPLE_WIPED_070, false)) return
+
+        val hadMedicationSample = prefs.getBoolean(LEGACY_KEY_SAMPLE_SEEDED, false)
+        val hadVitalsSample = prefs.getBoolean(LEGACY_KEY_VITALS_SEEDED, false)
+
+        if (hadMedicationSample) {
+            val current = medications()
+            val onlyTheSample = current.size == 1 &&
+                current.first().name == SAMPLE_MED_NAME &&
+                current.first().daysSupply == SAMPLE_MED_DAYS
+            if (onlyTheSample) writeMedications(emptyList())
         }
-        prefs.edit().putBoolean(KEY_SEEDED, true).apply()
+
+        if (hadVitalsSample) {
+            val current = vitals()
+            val kept = current.filter { it.id !in SAMPLE_VITAL_IDS }
+            if (kept.size != current.size) writeVitals(kept)
+        }
+
+        prefs.edit()
+            .putBoolean(KEY_SAMPLE_WIPED_070, true)
+            .remove(LEGACY_KEY_SAMPLE_SEEDED)
+            .remove(LEGACY_KEY_VITALS_SEEDED)
+            .apply()
     }
 
     // ------------------------------------------------- 워치·스마트링 혈압·맥박
@@ -274,33 +543,6 @@ class GilannaeStore(context: Context) {
 
     fun setFamilyLinked(linked: Boolean) {
         prefs.edit().putBoolean(KEY_FAMILY_VITALS_LINKED, linked).apply()
-    }
-
-    /** 앱을 처음 켰을 때 볼 수 있도록 정상 측정 2건(워치·스마트링)을 한 번만 넣습니다. */
-    fun seedSampleVitalsIfNeeded(now: LocalDateTime = LocalDateTime.now()) {
-        if (prefs.getBoolean(KEY_VITALS_SEEDED, false)) return
-        if (vitals().isEmpty()) {
-            val samples = listOf(
-                VitalRecord(
-                    id = "sample-watch",
-                    timeLabel = vitalTimeText(now.minusHours(3)),
-                    device = "워치",
-                    systolic = 124,
-                    diastolic = 78,
-                    pulse = 72
-                ),
-                VitalRecord(
-                    id = "sample-ring",
-                    timeLabel = vitalTimeText(now.minusDays(1)),
-                    device = "스마트링",
-                    systolic = 119,
-                    diastolic = 76,
-                    pulse = 68
-                )
-            )
-            writeVitals(samples)
-        }
-        prefs.edit().putBoolean(KEY_VITALS_SEEDED, true).apply()
     }
 
     private fun writeVitals(list: List<VitalRecord>) {
