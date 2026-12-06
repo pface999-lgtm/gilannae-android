@@ -32,6 +32,12 @@ sealed interface VoiceCommand {
     /** 메뉴 화면 열기 */
     data class OpenPage(val page: String, val label: String) : VoiceCommand
 
+    /** "티맵으로 바꿔줘" 처럼 쓸 지도 앱을 말한 경우 */
+    data class SelectMapApp(val app: PreferredMapApp) : VoiceCommand
+
+    /** "지도 변경" 처럼 앱은 말하지 않고 바꾸겠다고만 한 경우 → 어떤 지도인지 되묻는다 */
+    object ChangeMapApp : VoiceCommand
+
     /** 자주 가는 병원 등록 (이름을 못 알아들었으면 null) */
     data class RegisterHospital(val hospitalName: String?) : VoiceCommand
 
@@ -54,6 +60,7 @@ sealed interface VoiceCommand {
  * - 원샷(임의 목적지): "역곡역까지 버스로 안내해줘", "부천 중앙공원 가는 길" → 어떤 목적지든 목적지로 추출
  * - 목적지만: "부천역" → DestinationOnly("부천역")
  * - 이동수단만: "대중교통" → ModeOnly(TRANSIT)
+ * - 지도 앱: "네이버 지도" / "티맵으로 바꿔줘" / "지도 변경"
  * - 병원 등록: "자주 가는 병원 등록" / "순천향대 병원 자주 가는 병원으로 등록해줘"
  * - 약 등록: "약 등록" / "혈압약 30일치 오늘 처방 등록"
  *
@@ -89,6 +96,30 @@ object VoiceCommandParser {
     )
 
     private val goodbyeWords = listOf("그만", "취소", "종료", "꺼줘", "됐어", "됐습니다", "안할래", "안 할래")
+
+    /**
+     * 지도 앱 이름. 긴 이름을 앞에 두어 "네이버지도"가 "네이버"보다 먼저 잡히게 합니다.
+     * 마지막 두 개(네이버·카카오)는 "네이버"처럼 짧게 말해도 알아듣도록 둔 것입니다.
+     */
+    private val mapAppWords = listOf(
+        "네이버지도" to PreferredMapApp.NAVER,
+        "네이버맵" to PreferredMapApp.NAVER,
+        "네이버" to PreferredMapApp.NAVER,
+        "카카오맵" to PreferredMapApp.KAKAO,
+        "카카오지도" to PreferredMapApp.KAKAO,
+        "카카오" to PreferredMapApp.KAKAO,
+        "티맵" to PreferredMapApp.TMAP,
+        "tmap" to PreferredMapApp.TMAP,
+        "구글지도" to PreferredMapApp.GOOGLE,
+        "구글맵" to PreferredMapApp.GOOGLE,
+        "구글" to PreferredMapApp.GOOGLE
+    )
+
+    /** 앱 이름 없이 "지도 변경" 처럼만 말한 경우 */
+    private val mapChangePhrases = listOf(
+        "지도변경", "지도를변경", "지도바꿔", "지도를바꿔", "지도설정", "지도를설정",
+        "지도선택", "지도를선택", "맵변경", "맵바꿔", "지도앱변경", "지도앱바꿔"
+    )
 
     /** 건강관리 화면으로 바로 가는 낱말. "링"은 짧게 말했을 때만 인정합니다. */
     private val vitalShortWords = setOf("링", "링이", "링아", "링좀", "반지")
@@ -188,12 +219,19 @@ object VoiceCommandParser {
             text.contains("가줘") || text.contains("찾아")
         val routeIntent = hasDestinationMarker || text.contains("안내")
 
-        // 3) "병원 가는 길" → 등록된 병원 우선
+        // 3) 지도 앱 선택/변경 ("네이버 지도", "티맵으로 바꿔줘", "지도 변경")
+        //    목적지 표지가 함께 있으면("티맵으로 부천역까지") 길찾기로 봅니다.
+        if (!hasDestinationMarker) {
+            parseMapApp(text)?.let { return VoiceCommand.SelectMapApp(it) }
+            if (mapChangePhrases.any { compact.contains(it) }) return VoiceCommand.ChangeMapApp
+        }
+
+        // 4) "병원 가는 길" → 등록된 병원 우선
         if (text.contains("병원") && routeIntent) {
             return VoiceCommand.HospitalRoute(mode)
         }
 
-        // 4) 메뉴 명령 (목적지 표지·이동수단이 함께 있으면 경로 명령으로 본다)
+        // 5) 메뉴 명령 (목적지 표지·이동수단이 함께 있으면 경로 명령으로 본다)
         if (mode == null && !hasDestinationMarker) {
             // 워치·스마트링 혈압·맥박 확인 → 건강관리 화면
             if (isHealthCheck(text, compact)) {
@@ -206,7 +244,7 @@ object VoiceCommandParser {
             }
         }
 
-        // 5) 길찾기
+        // 6) 길찾기
         val destination = extractDestination(text)
         return when {
             destination.isNotEmpty() && mode != null -> VoiceCommand.FindRoute(destination, mode)
@@ -214,6 +252,13 @@ object VoiceCommandParser {
             mode != null -> VoiceCommand.ModeOnly(mode)
             else -> VoiceCommand.Unknown(raw)
         }
+    }
+
+    /** 발화에서 지도 앱 이름을 찾습니다. 못 찾으면 null. */
+    fun parseMapApp(raw: String): PreferredMapApp? {
+        val compact = normalize(raw).replace(" ", "")
+        if (compact.isEmpty()) return null
+        return mapAppWords.firstOrNull { compact.contains(it.first) }?.second
     }
 
     fun isCancel(raw: String): Boolean {

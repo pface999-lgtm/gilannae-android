@@ -29,6 +29,11 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="kakaomap" />
         </intent>
+        <!-- 티맵 -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="tmap" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.DIAL" />
             <data android:scheme="tel" />

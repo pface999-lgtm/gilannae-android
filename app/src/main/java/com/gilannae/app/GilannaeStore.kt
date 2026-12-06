@@ -87,6 +87,17 @@ object VitalRules {
     fun verdictText(isAbnormal: Boolean): String = if (isAbnormal) "이상" else "정상"
 }
 
+/**
+ * 길안내에 쓸 지도 앱.
+ * 처음에는 고르지 않은 상태(null)이고, 한 번 고르면 기억해 두었다가 다음부터는 묻지 않습니다.
+ */
+enum class PreferredMapApp(val label: String) {
+    NAVER("네이버지도"),
+    KAKAO("카카오맵"),
+    TMAP("티맵"),
+    GOOGLE("구글지도")
+}
+
 /** 측정 시각을 화면에 쓰는 문구로 (예: 12월 6일 오후 6:42) */
 fun vitalTimeText(now: LocalDateTime = LocalDateTime.now()): String =
     now.format(DateTimeFormatter.ofPattern("M월 d일 a h:mm", java.util.Locale.KOREAN))
@@ -108,6 +119,7 @@ class GilannaeStore(context: Context) {
         private const val KEY_VITALS = "vital_records"
         private const val KEY_VITALS_SEEDED = "vitals_seeded"
         private const val KEY_FAMILY_VITALS_LINKED = "family_vitals_linked"
+        private const val KEY_PREFERRED_MAP = "preferred_map_app"
 
         /** 기기에 보관하는 최근 측정 기록 수 */
         const val MAX_VITALS = 30
@@ -125,6 +137,18 @@ class GilannaeStore(context: Context) {
 
     fun saveBirthYear(year: Int) {
         prefs.edit().putInt(KEY_BIRTH_YEAR, year.coerceIn(1900, 2020)).apply()
+    }
+
+    // ------------------------------------------------------- 선호 지도 앱
+
+    /** 아직 고르지 않았으면 null 입니다. */
+    fun preferredMapApp(): PreferredMapApp? {
+        val raw = prefs.getString(KEY_PREFERRED_MAP, null) ?: return null
+        return PreferredMapApp.values().firstOrNull { it.name == raw }
+    }
+
+    fun setPreferredMapApp(app: PreferredMapApp) {
+        prefs.edit().putString(KEY_PREFERRED_MAP, app.name).apply()
     }
 
     // ------------------------------------------------------------ 병원

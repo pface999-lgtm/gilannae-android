@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -84,6 +85,11 @@ class GilannaeUiState {
     var destination by mutableStateOf("")
     var mode by mutableStateOf(TravelMode.TRANSIT)
     var pendingDestination by mutableStateOf<String?>(null)
+    var pendingMode by mutableStateOf(TravelMode.TRANSIT)
+
+    /** 길안내에 쓸 지도 앱. 아직 고르지 않았으면 null */
+    var preferredMapApp by mutableStateOf<PreferredMapApp?>(null)
+    var mapAppDialogOpen by mutableStateOf(false)
 
     var listening by mutableStateOf(false)
     var speaking by mutableStateOf(false)
@@ -119,6 +125,10 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_WOKE_BY_VOICE = "com.gilannae.app.extra.WOKE_BY_VOICE"
+
+        /** 지도 앱을 아직 고르지 않았을 때 묻는 멘트 */
+        private const val PREFERRED_MAP_QUESTION =
+            "어떤 지도로 안내해 드릴까요? 네이버지도, 카카오맵, 티맵, 구글지도 중에서 말씀해 주세요. 삐 소리 이후에 말씀하세요."
     }
 
     val ui = GilannaeUiState()
@@ -130,8 +140,8 @@ class MainActivity : ComponentActivity() {
 
     private var pendingVoiceAction: (() -> Unit)? = null
 
-    /** 대화 단계: 목적지·이동수단 되묻기, 병원 등록, 약 등록 슬롯 채우기 */
-    private enum class Stage { IDLE, DESTINATION, TRAVEL_MODE, HOSPITAL_NAME, MED_NAME, MED_DATE, MED_DAYS }
+    /** 대화 단계: 목적지·이동수단 되묻기, 지도 앱 고르기, 병원·약 등록 슬롯 채우기 */
+    private enum class Stage { IDLE, DESTINATION, TRAVEL_MODE, PREFERRED_MAP, HOSPITAL_NAME, MED_NAME, MED_DATE, MED_DAYS }
 
     private var stage = Stage.IDLE
     private var retryCount = 0
@@ -245,6 +255,7 @@ class MainActivity : ComponentActivity() {
         ui.reminders = store.reminderMedications()
         ui.vitals = store.vitals()
         ui.familyVitalsLinked = store.isFamilyLinked()
+        ui.preferredMapApp = store.preferredMapApp()
         ui.birthYear = store.birthYear()
         ui.age = welfare.ageOf(ui.birthYear)
         ui.benefits = welfare.benefitsFor(ui.birthYear)
@@ -314,6 +325,7 @@ class MainActivity : ComponentActivity() {
         retryCount += 1
         val prompt = when (stage) {
             Stage.TRAVEL_MODE -> "$reason 대중교통으로 가실까요, 도보로 가실까요? 삐 소리 이후에 말씀하세요."
+            Stage.PREFERRED_MAP -> "$reason 어떤 지도로 안내할지 다시 말씀해 주세요. 네이버지도, 카카오맵, 티맵, 구글지도 중에서 말씀하시면 됩니다. 삐 소리 이후에 말씀하세요."
             Stage.DESTINATION -> "$reason 다시 한 번 말씀해 주세요. 부천역까지 도보로 안내해줘, 처럼 말씀하시면 됩니다. 삐 소리 이후에 말씀하세요."
             else -> return
         }
@@ -367,12 +379,27 @@ class MainActivity : ComponentActivity() {
                 finishMedicationRegistration()
                 return
             }
+            Stage.PREFERRED_MAP -> {
+                val app = VoiceCommandParser.parseMapApp(raw)
+                if (app == null) {
+                    retryOrGiveUp(
+                        prompt = "네이버지도, 카카오맵, 티맵, 구글지도 중에서 말씀해 주세요. 삐 소리 이후에 말씀하세요.",
+                        giveUp = "지도는 화면의 지도 변경 버튼에서 고르실 수 있어요."
+                    )
+                    return
+                }
+                retryCount = 0
+                selectPreferredMap(app)
+                return
+            }
             else -> Unit
         }
 
         when (val command = VoiceCommandParser.parse(raw)) {
             is VoiceCommand.OpenPage -> openPage(command.page, command.label)
             is VoiceCommand.FindRoute -> showRoute(command.destination, command.mode)
+            is VoiceCommand.SelectMapApp -> selectPreferredMap(command.app)
+            VoiceCommand.ChangeMapApp -> askMapApp()
             is VoiceCommand.DestinationOnly -> askTravelMode(command.destination)
             is VoiceCommand.ModeOnly -> {
                 val pending = ui.pendingDestination
@@ -433,21 +460,78 @@ class MainActivity : ComponentActivity() {
         speakAndListen("$destination 가는 길을 찾았습니다. 대중교통으로 가실까요, 도보로 가실까요? 삐 소리 이후 말씀해 주세요.")
     }
 
+    /**
+     * 목적지와 이동수단이 정해졌을 때 부르는 곳.
+     * - 선호 지도 앱을 아직 고르지 않았으면 먼저 어떤 지도로 안내할지 묻고(삐 → 음성인식),
+     *   고르면 저장한 뒤 곧바로 그 앱으로 안내합니다.
+     * - 이미 고른 앱이 있으면 묻지 않고 바로 안내를 시작합니다.
+     */
     fun showRoute(destination: String, mode: TravelMode) {
         ui.destination = destination
         ui.mode = mode
         ui.pendingDestination = destination
+        ui.pendingMode = mode
         ui.page = "route"
+
+        val preferred = store.preferredMapApp()
+        if (preferred == null) {
+            stage = Stage.PREFERRED_MAP
+            retryCount = 0
+            speakAndListen(PREFERRED_MAP_QUESTION)
+            return
+        }
+
         stage = Stage.IDLE
         retryCount = 0
-        val guide = "${destination}까지 ${spokenModeLabel(mode)} 가는 길을 안내합니다. 지도 앱을 엽니다."
         // 안내 멘트를 읽은 직후 실제 지도 앱을 자동으로 실행합니다.
         // TTS 를 쓸 수 없는 기기에서도 speakThen 이 fallbackSpeak/즉시 실행으로 이어 줍니다.
-        voice.speakThen(guide) { openMap(destination, mode) }
+        voice.speakThen("${destination}까지 ${spokenModeLabel(mode)} 안내를 시작합니다.") {
+            openMap(destination, mode, preferred)
+        }
+    }
+
+    /**
+     * 선호 지도 앱을 기억해 두고, 안내 중이던 길이 있으면 그 앱으로 바로 안내합니다.
+     * 화면(지도 변경 버튼)·음성("티맵으로 바꿔줘") 모두 여기로 들어옵니다.
+     */
+    fun selectPreferredMap(app: PreferredMapApp) {
+        store.setPreferredMapApp(app)
+        ui.preferredMapApp = app
+        ui.mapAppDialogOpen = false
+        stage = Stage.IDLE
+        retryCount = 0
+
+        val destination = ui.pendingDestination ?: ui.destination
+        val onRouteScreen = ui.page == "route" && destination.isNotBlank()
+        if (!onRouteScreen) {
+            speakOnly("이제부터는 ${app.label}로 안내해 드립니다.")
+            return
+        }
+        voice.speakThen("다음부터는 ${app.label}로 안내해 드립니다.") {
+            openMap(destination, ui.pendingMode, app)
+        }
+    }
+
+    /** 화면의 지도 변경 버튼·"지도 변경" 발화 → 어떤 지도인지 묻습니다. */
+    fun askMapApp() {
+        requestAudioThen {
+            stage = Stage.PREFERRED_MAP
+            retryCount = 0
+            if (ui.page == "route") {
+                ui.pendingDestination = ui.destination
+                ui.pendingMode = ui.mode
+            }
+            speakAndListen(PREFERRED_MAP_QUESTION)
+        }
+    }
+
+    fun openMapAppPicker() {
+        ui.mapAppDialogOpen = true
     }
 
     fun changeMode(mode: TravelMode) {
         ui.mode = mode
+        ui.pendingMode = mode
         speakOnly("${ui.destination}까지 ${spokenModeLabel(mode)} 가는 길로 다시 안내합니다.")
     }
 
@@ -751,30 +835,57 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- 외부 앱
 
     /**
-     * 설치된 지도 앱을 찾아 실행합니다.
-     * 네이버지도 경로(도보/대중교통) → 네이버지도 검색 → 카카오맵 → 구글·기본 지도 순으로 시도하고,
-     * 모두 안 되면 앱 안의 경로 화면에 그대로 머물며 안내 문구만 띄웁니다.
+     * 고른 지도 앱으로 길안내를 엽니다.
+     * - NAVER: nmap://route/walk·public → nmap://search
+     * - KAKAO: kakaomap://search
+     * - TMAP: tmap://search
+     * - GOOGLE: google.navigation → geo:
+     * 고른 앱이 기기에 없으면 토스트로 알리고 기본 지도(geo:)로 넘어갑니다.
      */
-    fun openMap(destination: String, mode: TravelMode) {
-        val encoded = Uri.encode(destination)
-        val appName = Uri.encode(packageName)
-        val candidates = buildList {
-            when (mode) {
-                TravelMode.WALK -> add("nmap://route/walk?dname=$encoded&appname=$appName")
-                TravelMode.TRANSIT, TravelMode.BUS, TravelMode.SUBWAY ->
-                    add("nmap://route/public?dname=$encoded&appname=$appName")
-            }
-            add("nmap://search?query=$encoded&appname=$appName")
-            add("kakaomap://search?q=$encoded")
-            add("geo:0,0?q=$encoded")
+    fun openMap(destination: String, mode: TravelMode, preferred: PreferredMapApp? = store.preferredMapApp()) {
+        val target = preferred ?: PreferredMapApp.GOOGLE
+        for (raw in mapAppUris(target, destination, mode)) {
+            if (launchUri(raw)) return
         }
-        for (raw in candidates) {
-            val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: continue
-            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (intent.resolveActivity(packageManager) == null) continue
-            if (runCatching { startActivity(intent) }.isSuccess) return
+
+        // 고른 앱을 찾지 못한 경우: 설치 안내 후 기본 지도로 안전하게 넘어갑니다.
+        if (target != PreferredMapApp.GOOGLE) {
+            val message = "${target.label}가 설치되어 있지 않아 기본 지도로 엽니다."
+            ui.notice = message
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            for (raw in mapAppUris(PreferredMapApp.GOOGLE, destination, mode)) {
+                if (launchUri(raw)) return
+            }
+            if (launchUri("geo:0,0?q=${Uri.encode(destination)}")) return
         }
         announce("지도 앱을 찾지 못했어요. 화면의 경로 안내를 확인해 주세요.")
+    }
+
+    /** 지도 앱별로 시도할 주소 목록. 설치 여부는 [launchUri] 에서 확인합니다. */
+    private fun mapAppUris(app: PreferredMapApp, destination: String, mode: TravelMode): List<String> {
+        val query = Uri.encode(destination)
+        val appName = Uri.encode(packageName)
+        return when (app) {
+            PreferredMapApp.NAVER -> listOf(
+                if (mode == TravelMode.WALK) {
+                    "nmap://route/walk?dname=$query&appname=$appName"
+                } else {
+                    "nmap://route/public?dname=$query&appname=$appName"
+                },
+                "nmap://search?query=$query&appname=$appName"
+            )
+            PreferredMapApp.KAKAO -> listOf("kakaomap://search?q=$query")
+            PreferredMapApp.TMAP -> listOf("tmap://search?name=$query")
+            PreferredMapApp.GOOGLE -> listOf("google.navigation:q=$query", "geo:0,0?q=$query")
+        }
+    }
+
+    /** 주소를 열어 보아 성공하면 true. 그 스킴을 받을 앱이 없으면 false. */
+    private fun launchUri(raw: String): Boolean {
+        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
+        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (intent.resolveActivity(packageManager) == null) return false
+        return runCatching { startActivity(intent) }.isSuccess
     }
 
     fun dial(number: String) {
@@ -839,6 +950,7 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onModeChange = activity::changeMode,
                     onSpeakAgain = { activity.startVoiceSession() },
                     onOpenMap = { activity.openMap(ui.destination, ui.mode) },
+                    onChangeMapApp = activity::openMapAppPicker,
                     onBack = activity::goHome
                 )
                 "navigation" -> NavigationScreen(
@@ -900,7 +1012,16 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onFeature = { key -> activity.openPage(key, key) },
                     onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "병원", TravelMode.TRANSIT) },
                     onSignup = { ui.page = "signup" },
-                    onFamilyLinkToggle = activity::toggleFamilyVitalsLink
+                    onFamilyLinkToggle = activity::toggleFamilyVitalsLink,
+                    onChangeMapApp = activity::openMapAppPicker
+                )
+            }
+
+            if (ui.mapAppDialogOpen) {
+                MapAppPickerDialog(
+                    current = ui.preferredMapApp,
+                    onPick = activity::selectPreferredMap,
+                    onDismiss = { ui.mapAppDialogOpen = false }
                 )
             }
 
@@ -916,6 +1037,37 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
             }
         }
     }
+}
+
+@Composable
+private fun MapAppPickerDialog(
+    current: PreferredMapApp?,
+    onPick: (PreferredMapApp) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("어떤 지도로 안내할까요?", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column {
+                PreferredMapApp.values().forEach { app ->
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .clickable { onPick(app) },
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = current == app, onClick = null)
+                        Text(app.label, fontSize = 20.sp, color = Ink)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("닫기", fontSize = 17.sp) }
+        }
+    )
 }
 
 @Composable
@@ -950,7 +1102,8 @@ private fun HomeScreen(
     onFeature: (String) -> Unit,
     onHospitalRoute: () -> Unit,
     onSignup: () -> Unit,
-    onFamilyLinkToggle: (Boolean) -> Unit
+    onFamilyLinkToggle: (Boolean) -> Unit,
+    onChangeMapApp: () -> Unit
 ) {
     Column(
         Modifier
@@ -963,6 +1116,21 @@ private fun HomeScreen(
         Spacer(Modifier.height(14.dp))
         Text("안녕하세요!", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink)
         Text("무엇을 도와드릴까요?", fontSize = 20.sp, color = Ink)
+        Spacer(Modifier.height(10.dp))
+
+        // 선호 지도 앱 (한눈에 보고 바꿀 수 있는 작은 버튼)
+        OutlinedButton(
+            onClick = onChangeMapApp,
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+        ) {
+            Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "지도 앱: ${ui.preferredMapApp?.label ?: "아직 고르지 않았어요"}",
+                fontSize = 15.sp
+            )
+        }
         Spacer(Modifier.height(14.dp))
 
         // 약이 곧 떨어질 때 큰 글씨 알림
@@ -1277,6 +1445,7 @@ private fun RouteScreen(
     onModeChange: (TravelMode) -> Unit,
     onSpeakAgain: () -> Unit,
     onOpenMap: () -> Unit,
+    onChangeMapApp: () -> Unit,
     onBack: () -> Unit
 ) {
     ScreenColumn(title = "가는 길 안내", onBack = onBack) {
@@ -1342,6 +1511,37 @@ private fun RouteScreen(
         }
 
         Spacer(Modifier.height(6.dp))
+
+        // 지금 쓰는 지도 앱을 한눈에 보여 주고, 여기서 바로 바꿀 수 있게 합니다.
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("지도 앱", fontSize = 14.sp, color = Color.Gray)
+                    Text(
+                        ui.preferredMapApp?.label ?: "아직 고르지 않았어요",
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Ink
+                    )
+                }
+                OutlinedButton(
+                    onClick = onChangeMapApp,
+                    shape = RoundedCornerShape(20.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                ) {
+                    Text("지도 변경", fontSize = 15.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
         Button(onClick = onOpenMap, modifier = Modifier.fillMaxWidth().height(58.dp)) {
             Icon(Icons.Default.Map, contentDescription = null)
             Spacer(Modifier.width(8.dp))
