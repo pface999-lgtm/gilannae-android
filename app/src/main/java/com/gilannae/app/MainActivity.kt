@@ -753,7 +753,7 @@ class MainActivity : ComponentActivity() {
     /**
      * 설치된 지도 앱을 찾아 실행합니다.
      * 네이버지도 경로(도보/대중교통) → 네이버지도 검색 → 카카오맵 → 구글·기본 지도 순으로 시도하고,
-     * 모두 안 되면 앱 안의 경로 화면에 그대로 마물며 안내 문구만 띄웁니다.
+     * 모두 안 되면 앱 안의 경로 화면에 그대로 머물며 안내 문구만 띄웁니다.
      */
     fun openMap(destination: String, mode: TravelMode) {
         val encoded = Uri.encode(destination)
