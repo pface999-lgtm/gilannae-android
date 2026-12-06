@@ -19,6 +19,40 @@
 패키지: `com.gilannae.app` · compileSdk 35 · minSdk 26 (Android 8.0) · targetSdk 35
 UI: Jetpack Compose(BOM 2025.02.00), 초록색 `#287A55`, 큰 글씨·큰 버튼
 
+## v0.7.3 생년월일·전화번호 입력 커서 튐 수정
+
+### 1) 무슨 문제였나
+
+생년월일·전화번호 입력칸이 `onValueChange` 안에서 문자열에 `-` 를 집어넣어 **값 자체를 바꾸고** 있었습니다.
+안드로이드 IME 는 자기가 넣은 글자 수를 기준으로 커서 위치를 기억하기 때문에, 값의 글자 수가 갑자기 늘어나면
+커서가 맨 앞(`0`)으로 튀거나 숫자가 엉뚱한 순서로 들어갔습니다.
+
+### 2) 어떻게 고쳤나 — 값은 숫자만, 모양만 하이픈
+
+- 화면 상태(`GilannaeUiState`)에는 **숫자만** 담습니다.
+  - 생년월일: `filter { it.isDigit() }.take(8)` · 연락처: `filter { it.isDigit() }.take(11)`
+- 보이는 모양은 `VisualTransformation` 이 담당합니다. (값은 그대로, 화면만 바뀜 → IME 커서가 어긋나지 않음)
+  - `BirthDateVisualTransformation` — `19800911` → `1980-09-11`
+  - `PhoneVisualTransformation` — `01012345678` → `010-1234-5678`, `0212345678` → `02-1234-5678`, `0311234567` → `031-123-4567`
+- 커서 계산은 `DigitGroupOffsetMapping` 하나로 모았습니다. `originalToTransformed` / `transformedToOriginal` 모두
+  0..length 밖으로 나가지 않고(강제 보정), 커서를 뒤로 보내지 않으며, 왕복(`원본 → 화면 → 원본`)이 항상 맞습니다.
+- 바뀐 입력칸 **7곳 전부**: 회원가입 생년월일 · 회원가입 연락처 · 회원가입 자녀 연락처 · 혜택 알림 자녀 연락처 대화상자 ·
+  회원정보 수정 생년월일 · 회원정보 수정 전화번호 · 회원정보 수정 자녀·가족 전화번호
+- 저장·검사는 예전과 똑같이 `AccountInput.formatBirthDate` / `formatPhone` 으로 `YYYY-MM-DD` · `010-1234-5678`
+  형태로 바꿔 넘기므로 `GilannaeStore` 저장 형식(JSON `birthDate`, `phone`, `guardianPhone`)과 그대로 호환됩니다.
+  기존에 저장된 값을 불러올 때는 `birthDateDigits` / `phoneDigits` 로 숫자만 남겨 시작합니다.
+- `02` 로 시작하는 서울 지역번호는 10자리일 때도 `02-1234-5678`(2-4-4)로 보여 줍니다. (예전에는 `021-234-5678` 로 잘못 끊겼습니다)
+
+### 3) 이번 버전 검증
+
+- `versionCode = 10`, `versionName = "0.7.3"` · `assembleDebug` 성공
+- `zipalign -c 4` 통과, `apksigner verify` 통과(v2 서명), `aapt2 dump badging` 에서 versionCode 10 / versionName 0.7.3 확인
+- JVM 단위 테스트 **21개 전부 통과**
+  - `InputVisualTransformationTest` 9개 — 두 변환의 `originalToTransformed` / `transformedToOriginal` 을 **모든 글자 수 · 모든 커서 위치(0..length)** 에서 검증. 범위 초과 없음, 커서 역전 없음, 왕복 일치, 숫자 순서 보존, 가운데 삽입(`010-9123-4567`)까지 확인
+  - `AccountInputFormatTest` 3개 — 저장 형식(`1980-09-11`, `010-1234-5678`, `02-1234-5678`, `031-123-4567`)과 자리수 제한
+  - `MedicationDictionaryTest` 9개 — 기존 약 이름 보정 회귀 없음
+- `git grep` 으로 `TAGO_API_KEY` 값이 저장소에 들어가지 않았음을 확인(키는 `local.properties` 에만 있음)
+
 ## v0.7.2 내 상세정보 입력 · 약 정보 확인 · 복용 시간 알림
 
 ### 1) 내 상세정보 입력·수정 (`profile_edit`)

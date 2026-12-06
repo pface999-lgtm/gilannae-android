@@ -74,9 +74,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -470,7 +473,7 @@ class MainActivity : ComponentActivity() {
         ui.guardianSaved = family.hasGuardian()
         ui.familyRequests = family.requests()
         if (ui.guardianName.isBlank()) ui.guardianName = family.guardianName().orEmpty()
-        if (ui.guardianPhone.isBlank()) ui.guardianPhone = family.guardianPhone().orEmpty()
+        if (ui.guardianPhone.isBlank()) ui.guardianPhone = AccountInput.phoneDigits(family.guardianPhone().orEmpty())
     }
 
     /**
@@ -1447,14 +1450,16 @@ class MainActivity : ComponentActivity() {
         }
         ui.profileEditFromSignup = fromSignup
         ui.editName = profile.name
-        ui.editBirthDate = profile.birthDateText()
+        ui.editBirthDate = AccountInput.birthDateDigits(profile.birthDateText())
         ui.editGender = profile.gender
         ui.editBloodType = profile.bloodType
         ui.editAddress = profile.address
-        ui.editPhone = profile.phone
+        ui.editPhone = AccountInput.phoneDigits(profile.phone)
         ui.editConditions = profile.conditions
         ui.editGuardianName = profile.guardianName.ifBlank { family.guardianName().orEmpty() }
-        ui.editGuardianPhone = profile.guardianPhone.ifBlank { family.guardianPhone().orEmpty() }
+        ui.editGuardianPhone = AccountInput.phoneDigits(
+            profile.guardianPhone.ifBlank { family.guardianPhone().orEmpty() }
+        )
         ui.editError = ""
         stage = Stage.IDLE
         ui.page = "profile_edit"
@@ -1474,14 +1479,18 @@ class MainActivity : ComponentActivity() {
         ui.editError = ""
     }
 
-    /** 생년월일은 회원가입 화면처럼 숫자 8자리만 넣어도 하이픈을 넣어 줍니다. */
+    /**
+     * 생년월일은 숫자 8자리만 담아 둡니다. 화면에 하이픈을 보여 주는 일은
+     * BirthDateVisualTransformation 이 하므로, 값 자체는 건드리지 않습니다. (v0.7.3)
+     */
     fun updateEditBirthDate(value: String) {
-        ui.editBirthDate = AccountInput.formatBirthDate(value)
+        ui.editBirthDate = AccountInput.birthDateDigits(value)
         ui.editError = ""
     }
 
+    /** 연락처도 숫자만 담아 둡니다. 보이는 모양은 PhoneVisualTransformation 이 만듭니다. */
     fun updateEditPhone(value: String) {
-        ui.editPhone = AccountInput.formatPhone(value)
+        ui.editPhone = AccountInput.phoneDigits(value)
         ui.editError = ""
     }
 
@@ -1513,7 +1522,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun updateEditGuardianPhone(value: String) {
-        ui.editGuardianPhone = AccountInput.formatPhone(value)
+        ui.editGuardianPhone = AccountInput.phoneDigits(value)
     }
 
     /** 회원정보와 상세정보를 저장합니다. 가족 연락처는 가족 알림에도 같이 씁니다. */
@@ -1527,14 +1536,14 @@ class MainActivity : ComponentActivity() {
             val result = store.updateProfile(
                 userId = profile.userId,
                 name = ui.editName,
-                birthDateText = ui.editBirthDate,
-                phone = ui.editPhone,
+                birthDateText = AccountInput.formatBirthDate(ui.editBirthDate),
+                phone = AccountInput.formatPhone(ui.editPhone),
                 gender = ui.editGender,
                 bloodType = ui.editBloodType,
                 address = ui.editAddress,
                 conditions = ui.editConditions,
                 guardianName = ui.editGuardianName,
-                guardianPhone = ui.editGuardianPhone
+                guardianPhone = AccountInput.formatPhone(ui.editGuardianPhone)
             )
         ) {
             is AuthResult.Failure -> {
@@ -1550,7 +1559,7 @@ class MainActivity : ComponentActivity() {
                 ui.editError = ""
                 refreshSavedData()
                 ui.guardianName = updated.guardianName
-                ui.guardianPhone = updated.guardianPhone
+                ui.guardianPhone = AccountInput.phoneDigits(updated.guardianPhone)
                 ui.profileEditFromSignup = false
                 ui.page = "profile"
                 ui.notice = "회원정보를 저장했습니다."
@@ -1573,14 +1582,14 @@ class MainActivity : ComponentActivity() {
         ui.signupError = ""
     }
 
-    /** 생년월일은 숫자만 받아 19550315 → 1955-03-15 처럼 자동으로 하이픈을 넣습니다. */
+    /** 생년월일은 숫자만 담고, 화면의 하이픈은 BirthDateVisualTransformation 이 보여 줍니다. */
     fun updateSignupBirthDate(value: String) {
-        ui.signupBirthDate = AccountInput.formatBirthDate(value)
+        ui.signupBirthDate = AccountInput.birthDateDigits(value)
         ui.signupError = ""
     }
 
     fun updateSignupPhone(value: String) {
-        ui.signupPhone = AccountInput.formatPhone(value)
+        ui.signupPhone = AccountInput.phoneDigits(value)
         ui.signupError = ""
     }
 
@@ -1619,8 +1628,8 @@ class MainActivity : ComponentActivity() {
         when (
             val result = store.signUp(
                 name = ui.signupName,
-                birthDateText = ui.signupBirthDate,
-                phone = ui.signupPhone,
+                birthDateText = AccountInput.formatBirthDate(ui.signupBirthDate),
+                phone = AccountInput.formatPhone(ui.signupPhone),
                 userId = ui.signupUserId,
                 password = ui.signupPassword,
                 passwordConfirm = ui.signupPasswordConfirm,
@@ -1681,7 +1690,7 @@ class MainActivity : ComponentActivity() {
     }
 
     fun updateGuardianPhone(value: String) {
-        ui.guardianPhone = value
+        ui.guardianPhone = AccountInput.phoneDigits(value)
     }
 
     fun saveGuardian() {
@@ -1689,7 +1698,10 @@ class MainActivity : ComponentActivity() {
             announce("자녀 연락처를 입력해 주세요.")
             return
         }
-        family.saveGuardian(ui.guardianName.ifBlank { "자녀" }, ui.guardianPhone)
+        family.saveGuardian(
+            ui.guardianName.ifBlank { "자녀" },
+            AccountInput.formatPhone(ui.guardianPhone)
+        )
         refreshSavedData()
         announce("자녀 연락처를 저장했습니다.")
     }
@@ -1725,12 +1737,12 @@ class MainActivity : ComponentActivity() {
 
     fun saveGuardianAndNotify() {
         val name = ui.dialogGuardianName.ifBlank { "자녀" }
-        val phone = ui.dialogGuardianPhone.trim()
+        val phone = AccountInput.phoneDigits(ui.dialogGuardianPhone)
         if (phone.isEmpty()) {
             announce("자녀 전화번호를 입력해 주세요.")
             return
         }
-        family.saveGuardian(name, phone)
+        family.saveGuardian(name, AccountInput.formatPhone(phone))
         ui.guardianName = name
         ui.guardianPhone = phone
         val benefit = ui.guardianDialogBenefit
@@ -3651,7 +3663,7 @@ private fun BenefitsScreen(
                 Spacer(Modifier.width(8.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (ui.guardianSaved) "자녀 ${ui.guardianName.ifBlank { "보호자" }} · ${ui.guardianPhone}" else "자녀 연락처가 아직 없어요",
+                        if (ui.guardianSaved) "자녀 ${ui.guardianName.ifBlank { "보호자" }} · ${AccountInput.formatPhone(ui.guardianPhone)}" else "자녀 연락처가 아직 없어요",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = Ink
@@ -3764,7 +3776,7 @@ private fun EmergencyScreen(
         Spacer(Modifier.height(12.dp))
         Button(
             onClick = {
-                val phone = ui.guardianPhone
+                val phone = AccountInput.phoneDigits(ui.guardianPhone)
                 if (phone.isNotBlank()) onDial(phone)
                 else onAnnounce("등록된 자녀 연락처가 없어요. 회원가입 화면에서 자녀 연락처를 등록해 주세요.")
             },
@@ -3852,6 +3864,7 @@ private fun SignupScreen(
             label = { Text("생년월일 (예: 1955-03-15)") },
             placeholder = { Text("19550315") },
             singleLine = true,
+            visualTransformation = BirthDateVisualTransformation,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth()
         )
@@ -3865,6 +3878,7 @@ private fun SignupScreen(
             onValueChange = onPhoneChange,
             label = { Text("휴대폰 번호 (예: 010-1234-5678)") },
             singleLine = true,
+            visualTransformation = PhoneVisualTransformation,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
             modifier = Modifier.fillMaxWidth()
         )
@@ -3949,6 +3963,8 @@ private fun SignupScreen(
             onValueChange = onGuardianPhone,
             label = { Text("자녀 전화번호 (예: 010-1234-5678)") },
             singleLine = true,
+            visualTransformation = PhoneVisualTransformation,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
@@ -4257,7 +4273,9 @@ private fun GuardianDialog(
                     value = ui.dialogGuardianPhone,
                     onValueChange = onPhoneChange,
                     label = { Text("전화번호") },
-                    singleLine = true
+                    singleLine = true,
+                    visualTransformation = PhoneVisualTransformation,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone)
                 )
             }
         },
@@ -4268,6 +4286,66 @@ private fun GuardianDialog(
             TextButton(onClick = onDismiss) { Text("취소", fontSize = 15.sp) }
         }
     )
+}
+
+// ============================================ v0.7.3 생년월일·전화번호 입력칸
+/**
+ * 숫자는 값 그대로 두고, 화면에 보여 줄 때만 하이픈을 끼우는 입력칸의 커서 계산기.
+ *
+ * 예전에는 onValueChange 에서 문자열에 '-' 를 집어넣어 값을 바꿨기 때문에,
+ * 안드로이드 IME 가 기억하는 글자 수와 실제 값의 글자 수가 어긋나 커서가 맨 앞(0)으로
+ * 튀거나 숫자가 엉뚱한 순서로 들어갔습니다. 이제 값은 숫자만 담고 모양만 바꿉니다.
+ *
+ * 원본: 19800911 (숫자만)  →  화면: 1980-09-11 (하이픈 포함)
+ * 하이픈은 원본 기준 [4, 6] 자리에 끼어듭니다.
+ */
+private class DigitGroupOffsetMapping(
+    private val originalLength: Int,
+    groupEnds: List<Int>
+) : OffsetMapping {
+
+    /** 실제로 화면에 찍히는 하이픈의 원본 위치 (마지막 글자 뒤에는 넣지 않습니다) */
+    private val hyphenPositions: List<Int> =
+        groupEnds.filter { it in 1 until originalLength }.distinct().sorted()
+
+    /** 화면에 찍히는 전체 글자 수 (숫자 + 하이픈) */
+    private val transformedLength: Int = originalLength + hyphenPositions.size
+
+    /** 화면에서 각 하이픈이 놓이는 자리 */
+    private val hyphenScreenPositions: List<Int> =
+        hyphenPositions.mapIndexed { index, position -> position + index }
+
+    override fun originalToTransformed(offset: Int): Int {
+        val safe = offset.coerceIn(0, originalLength)
+        return (safe + hyphenPositions.count { it <= safe }).coerceIn(0, transformedLength)
+    }
+
+    override fun transformedToOriginal(offset: Int): Int {
+        val safe = offset.coerceIn(0, transformedLength)
+        return (safe - hyphenScreenPositions.count { it < safe }).coerceIn(0, originalLength)
+    }
+}
+
+/** 생년월일 입력칸: 값은 숫자 8자리, 화면은 1955-03-15 */
+object BirthDateVisualTransformation : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val digits = AccountInput.birthDateDigits(text.text)
+        return TransformedText(
+            AnnotatedString(AccountInput.joinWithHyphen(digits, AccountInput.birthDateGroupEnds(digits))),
+            DigitGroupOffsetMapping(digits.length, AccountInput.birthDateGroupEnds(digits))
+        )
+    }
+}
+
+/** 연락처 입력칸: 값은 숫자 11자리, 화면은 010-1234-5678 */
+object PhoneVisualTransformation : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val digits = AccountInput.phoneDigits(text.text)
+        return TransformedText(
+            AnnotatedString(AccountInput.joinWithHyphen(digits, AccountInput.phoneGroupEnds(digits))),
+            DigitGroupOffsetMapping(digits.length, AccountInput.phoneGroupEnds(digits))
+        )
+    }
 }
 
 // ============================================================ v0.7.2 약·회원정보 UI
@@ -4630,6 +4708,7 @@ private fun ProfileEditScreen(
             label = { Text("생년월일 (예: 1955-03-15)") },
             placeholder = { Text("19550315") },
             singleLine = true,
+            visualTransformation = BirthDateVisualTransformation,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth()
         )
@@ -4678,6 +4757,7 @@ private fun ProfileEditScreen(
             onValueChange = onPhoneChange,
             label = { Text("전화번호") },
             singleLine = true,
+            visualTransformation = PhoneVisualTransformation,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
             modifier = Modifier.fillMaxWidth()
         )
@@ -4719,6 +4799,7 @@ private fun ProfileEditScreen(
             onValueChange = onGuardianPhoneChange,
             label = { Text("자녀·가족 전화번호") },
             singleLine = true,
+            visualTransformation = PhoneVisualTransformation,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
             modifier = Modifier.fillMaxWidth()
         )

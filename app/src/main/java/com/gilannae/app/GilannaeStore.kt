@@ -193,22 +193,25 @@ sealed class AuthResult {
 
 /**
  * 입력값을 화면에서 쓰기 좋게 다듬는 도우미들.
- * 생년월일은 숫자 8자리를 넣으면 YYYY-MM-DD 로 자동으로 하이픈을 넣어 줍니다.
+ * 생년월일·연락처는 화면 상태에는 **숫자만** 담아 두고(커서가 튀지 않게),
+ * 보여 줄 때와 저장할 때만 하이픈을 넣습니다. (v0.7.3)
  */
 object AccountInput {
 
     /** 숫자만 남기고 8자리까지만 (생년월일) */
     fun birthDateDigits(raw: String): String = raw.filter { it.isDigit() }.take(8)
 
-    /** 19550315 → 1955-03-15 처럼 입력하는 동안 자동으로 하이픈을 넣습니다. */
-    fun formatBirthDate(raw: String): String {
+    /**
+     * 생년월일에 하이픈이 들어갈 자리(숫자 기준 위치).
+     * 19550315 → 4, 6  /  195503 → 4  /  1955 → 없음
+     */
+    fun birthDateGroupEnds(raw: String): List<Int> {
         val digits = birthDateDigits(raw)
-        return buildString {
-            append(digits.take(4))
-            if (digits.length > 4) append('-').append(digits.substring(4, minOf(6, digits.length)))
-            if (digits.length > 6) append('-').append(digits.substring(6))
-        }
+        return listOf(4, 6).filter { it < digits.length }
     }
+
+    /** 19550315 → 1955-03-15 처럼 입력하는 동안 자동으로 하이픈을 넣습니다. */
+    fun formatBirthDate(raw: String): String = joinWithHyphen(birthDateDigits(raw), birthDateGroupEnds(raw))
 
     /** "1955-03-15" 또는 "19550315" 를 날짜로. 형식이 틀리면 null. */
     fun parseBirthDate(raw: String): LocalDate? {
@@ -225,13 +228,38 @@ object AccountInput {
     /** 숫자만 남기고 11자리까지 (연락처) */
     fun phoneDigits(raw: String): String = raw.filter { it.isDigit() }.take(11)
 
-    /** 01012345678 → 010-1234-5678 */
-    fun formatPhone(raw: String): String {
+    /**
+     * 연락처에 하이픈이 들어갈 자리(숫자 기준 위치).
+     * 02로 시작하면 02-1234-5678(2-4-4), 그 밖의 11자리는 010-1234-5678(3-4-4),
+     * 10자리 지역번호는 031-123-4567(3-3-4)로 나눕니다.
+     */
+    fun phoneGroupEnds(raw: String): List<Int> {
         val digits = phoneDigits(raw)
         return when {
-            digits.length == 11 -> "${digits.substring(0, 3)}-${digits.substring(3, 7)}-${digits.substring(7)}"
-            digits.length == 10 -> "${digits.substring(0, 3)}-${digits.substring(3, 6)}-${digits.substring(6)}"
-            else -> digits
+            digits.startsWith("02") -> listOf(2, 6)
+            digits.length == 10 -> listOf(3, 6)
+            else -> listOf(3, 7)
+        }.filter { it < digits.length }
+    }
+
+    /** 01012345678 → 010-1234-5678 / 0212345678 → 02-1234-5678 */
+    fun formatPhone(raw: String): String = joinWithHyphen(phoneDigits(raw), phoneGroupEnds(raw))
+
+    /** 숫자 문자열을 정해진 자리에서 '-'로 끊어 보여 줍니다. */
+    fun joinWithHyphen(digits: String, ends: List<Int>): String {
+        if (ends.isEmpty()) return digits
+        return buildString {
+            var start = 0
+            for (end in ends) {
+                if (end > digits.length || end <= start) continue
+                if (length > 0) append('-')
+                append(digits, start, end)
+                start = end
+            }
+            if (start < digits.length) {
+                if (length > 0) append('-')
+                append(digits, start, digits.length)
+            }
         }
     }
 }
