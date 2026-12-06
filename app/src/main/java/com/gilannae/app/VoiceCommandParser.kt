@@ -97,6 +97,51 @@ object VoiceCommandParser {
         "걸어" to TravelMode.WALK
     )
 
+    /**
+     * 이동수단 어간. 뒤에 조사("버스로"), "타고", 구어체 어미("걸어갈께")가 붙어도 알아듣습니다.
+     */
+    private val modeStems = listOf(
+        "대중교통" to TravelMode.TRANSIT,
+        "버스나지하철" to TravelMode.TRANSIT,
+        "버스랑지하철" to TravelMode.TRANSIT,
+        "버스와지하철" to TravelMode.TRANSIT,
+        "지하철" to TravelMode.SUBWAY,
+        "전철" to TravelMode.SUBWAY,
+        "버스" to TravelMode.BUS,
+        "도보" to TravelMode.WALK,
+        "걸어" to TravelMode.WALK
+    )
+
+    /** 어간에 붙는 조사·"타고"·"서". 긴 것부터 지웁니다. */
+    private val modeJoins = listOf("으로", "로", "이나", "나", "랑", "와", "과", "타서", "서", "타고", "타", "")
+
+    /** "갈께", "가자" 처럼 길찾기 의도를 나타내는 구어체 어미. */
+    private val routeVerbEndings = listOf(
+        "갈께요", "갈께", "갈게요", "갈게", "갈래요", "갈래", "갈까요", "갈까", "갈거야", "갈거예요",
+        "갈거", "가자", "가려고", "가려면", "가고싶어", "가고싶은데", "가고싶다", "가야돼", "가야해",
+        "가야지", "가줘", "가주세요", "가", "감", "갈", "올께", "올게", "타고가", "타고갈게", "타고갈께",
+        "타고", "데려다줘", "모셔다줘"
+    )
+
+    /**
+     * "걸어갈께", "버스타고 갈게", "지하철타고가자" 처럼 이동수단과 동사가 붙은 표현.
+     * 목적지에 붙여 말한 경우(예: "평택대학교걸어갈께")에도 떼어 낼 수 있도록
+     * 낱말 끝에서 이 표현을 찾아 지웁니다.
+     */
+    private data class ModeExpression(val text: String, val mode: TravelMode)
+
+    private val modeExpressions: List<ModeExpression> = buildList {
+        for ((stem, mode) in modeStems) {
+            for (join in modeJoins) {
+                val base = stem + join
+                add(ModeExpression(base, mode))
+                for (verb in routeVerbEndings) {
+                    add(ModeExpression(base + verb, mode))
+                }
+            }
+        }
+    }.distinctBy { it.text }.sortedByDescending { it.text.length }
+
     private val goodbyeWords = listOf("그만", "취소", "종료", "꺼줘", "됐어", "됐습니다", "안할래", "안 할래")
 
     /**
@@ -128,14 +173,26 @@ object VoiceCommandParser {
 
     private val vitalPhrases = listOf("스마트링", "스마트 링", "워치", "맥박", "혈압", "심박")
 
-    private val destinationMarkers = listOf("까지", "가는", "갈", "가려", "가고", "가실", "행", "으로가")
+    private val destinationMarkers = listOf(
+        "까지", "가는", "갈", "가려", "가고", "가실", "행", "으로가",
+        // 구어체(v0.7.1): "평택대학교 걸어갈께", "부천역 버스타고 갈게", "부천시청 가야돼"
+        "갈께", "갈게", "갈래", "갈거", "가자", "가야", "걸어", "타고",
+        // "순천향대 병원 어떻게 가요" 처럼 목적지를 말하고 가는 법을 물을 때
+        "어떻게가", "어케가"
+    )
 
     private val requestPhrases = listOf(
         "안내해주세요", "안내해줘", "안내해", "안내좀", "안내",
         "알려주세요", "알려줘", "알려",
         "찾아주세요", "찾아줘", "찾아",
-        "가주세요", "가줘", "가실까요", "가실래요", "갈까요", "갈래요", "갈래",
+        "가주세요", "가줘", "가 주세요", "가실까요", "가실래요", "갈까요", "갈래요", "갈래",
         "가려고", "가려면", "가고싶어", "가고 싶어", "가고", "가자",
+        // 구어체(v0.7.1): "평택대학교 걸어갈께", "버스타고 갈게", "인천공항 데려다줘"
+        "갈께요", "갈께", "갈게요", "갈게", "갈거야", "갈거예요", "갈거", "갈라고", "갈라고요",
+        "가야돼", "가야해", "가야지", "가고싶은데", "가고 싶은데", "가고 싶어요",
+        "타고갈게", "타고갈께", "타고가", "타고", "데려다줘", "데려다 주세요", "모셔다줘", "모셔다 주세요",
+        "어떻게 가", "어떻게 가요", "어케 가", "보여줘", "보여 주세요", "열어줘", "켜줘",
+        "볼게", "볼래",
         "부탁해요", "부탁해", "부탁", "해주세요", "해줘", "주세요", "줘",
         "가는길", "가는 길", "가는", "어떻게", "방법", "경로"
     )
@@ -146,7 +203,11 @@ object VoiceCommandParser {
         "까지", "으로", "로", "에", "에서", "부터", "하고", "해줘", "주세요", "부탁",
         "갈까요", "가실까요", "갈래", "좀요", "네", "예", "응",
         // "안내해 주세요"처럼 띄어 말해졌을 때 남는 꼬리
-        "해", "줘", "주", "줄", "줄래", "해줄래", "해주라", "주라", "줌", "할래", "해봐"
+        "해", "줘", "주", "줄", "줄래", "해줄래", "해주라", "주라", "줌", "할래", "해봐",
+        // 구어체(v0.7.1)
+        "갈께", "갈게", "갈거야", "갈라고", "가야돼", "가야해", "가야지", "가고싶은데",
+        "타고", "타고가", "타고갈게", "타고갈께", "데려다줘", "모셔다줘",
+        "보여줘", "열어줘", "켜줘", "볼게", "볼래", "어케", "할게", "할께", "할래", "할래요"
     )
 
     /** 목적지가 아니라 이동수단을 말한 토큰. "버스나", "지하철로" 같은 형태를 걸러 냅니다. */
@@ -165,10 +226,12 @@ object VoiceCommandParser {
         "자주 가는 병원 등록해줘", "자주 가는 병원 등록", "자주가는병원등록",
         "자주 가는 병원", "자주가는병원", "단골 병원",
         "병원으로 등록해줘", "병원으로 등록", "병원 등록해줘", "병원 등록해 주세요", "병원 등록",
+        "등록할게", "등록할께", "등록할래", "등록할래요", "등록하자", "등록할거야", "저장할게", "추가할게",
         "등록해줘", "등록해 주세요", "등록", "저장해줘", "저장", "추가해줘", "추가"
     )
 
     private val medRequestPhrases = listOf(
+        "등록할게", "등록할께", "등록할래", "등록할래요", "등록하자", "등록할거야", "저장할게", "추가할게",
         "복용약 등록해줘", "복용약 등록", "복용 중인 약 등록", "복용중인약등록",
         "먹는 약 등록", "약 등록해줘", "약 등록해 주세요", "약 등록",
         "처방 등록해줘", "처방 등록", "등록해줘", "등록해 주세요", "등록",
@@ -177,7 +240,8 @@ object VoiceCommandParser {
 
     private val medFillers = setOf(
         "좀", "제발", "처방", "처방받은", "처방받았어", "받았어", "복용", "복용중인", "먹는",
-        "오늘", "어제", "그저께", "그제", "금일", "으로", "로", "에", "의", "약", "치", "분", "어치", "짜리"
+        "오늘", "어제", "그저께", "그제", "금일", "으로", "로", "에", "의", "약", "치", "분", "어치", "짜리",
+        "할게", "할께", "할래", "할래요", "할거야", "하자", "등록할게", "등록할께"
     )
 
     private val datePatterns = listOf(
@@ -341,8 +405,29 @@ object VoiceCommandParser {
             if (word.isEmpty()) continue
             modes.firstOrNull { it.first == word || it.first + "로" == word || it.first + "으로" == word }
                 ?.let { return it.second }
+            // "걸어갈께", "버스타고", "지하철타고가자" 처럼 붙여 말한 결합형
+            modeFromExpression(word)?.let { return it }
         }
         return modes.firstOrNull { compact.contains(it.first) }?.second
+    }
+
+    /** 낱말({"걸어갈께"})이 이동수단 표현으로 끝나면 그 이동수단을 돌려줍니다. */
+    private fun modeFromExpression(word: String): TravelMode? =
+        modeExpressions.firstOrNull { matchesModeExpression(word, it) }?.mode
+
+    private fun matchesModeExpression(word: String, expression: ModeExpression): Boolean =
+        word.endsWith(expression.text)
+
+    /** 목적지 낱말 끝에 붙은 이동수단·동사 표현을 떼어 냅니다. ("평택대학교걸어갈께" → "평택대학교") */
+    private fun stripModeExpressions(token: String): String {
+        var work = token
+        var guard = 0
+        while (guard < 4) {
+            val found = modeExpressions.firstOrNull { matchesModeExpression(work, it) } ?: break
+            work = work.removeSuffix(found.text)
+            guard++
+        }
+        return work
     }
 
     /** "혈압", "맥박", "워치", "링" 처럼 건강 수치를 확인하려는 발화인지 */
@@ -362,7 +447,8 @@ object VoiceCommandParser {
             // "부천역까지도보로"처럼 붙여 말해 한 토큰에 목적지와 표지가 섞인 경우 목적지까지만 쓴다.
             val cut = token.indexOf("까지")
             val base = if (cut > 0 && cut + 2 < token.length) token.substring(0, cut) else token
-            val stripped = stripParticles(base)
+            // "평택대학교걸어갈께"처럼 목적지에 이동수단·동사를 붙여 말한 경우 떼어 낸다.
+            val stripped = stripParticles(stripModeExpressions(stripParticles(base)))
             if (stripped.isBlank()) return@mapNotNull null
             if (stripped in fillerTokens) return@mapNotNull null
             if (modeTokenPattern.matches(stripped.replace(" ", ""))) return@mapNotNull null

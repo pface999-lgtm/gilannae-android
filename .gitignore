@@ -20,3 +20,6 @@ hs_err_pid*.log
 # build sandbox / kotlin
 ?/
 .kotlin/
+
+# JVM 점검 스크립트 산출물
+parsertest/build/

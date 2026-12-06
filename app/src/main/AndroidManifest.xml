@@ -37,6 +37,11 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="tmap" />
         </intent>
+        <!-- 구글지도 길찾기 (google.navigation:) -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="google.navigation" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.DIAL" />
             <data android:scheme="tel" />

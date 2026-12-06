@@ -3,6 +3,7 @@ package com.gilannae.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.location.Geocoder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -79,6 +80,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -86,8 +88,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.util.Locale
 
 private val Green = Color(0xFF287A55)
 private val Pale = Color(0xFFEAF4EE)
@@ -599,11 +607,9 @@ class MainActivity : ComponentActivity() {
 
         stage = Stage.IDLE
         retryCount = 0
-        // 안내 멘트를 읽은 직후 실제 지도 앱을 자동으로 실행합니다.
-        // TTS 를 쓸 수 없는 기기에서도 speakThen 이 fallbackSpeak/즉시 실행으로 이어 줍니다.
-        voice.speakThen("${destination}까지 ${spokenModeLabel(mode)} 안내를 시작합니다.") {
-            openMap(destination, mode, preferred)
-        }
+        // 안내 멘트는 소리로만 읽고, 다 읽기를 기다리지 않고 곧바로 지도 앱을 엽니다. (v0.7.1)
+        speakOnly("${destination}까지 ${spokenModeLabel(mode)} 안내를 시작합니다.")
+        openMap(destination, mode, preferred)
     }
 
     /**
@@ -623,9 +629,8 @@ class MainActivity : ComponentActivity() {
             speakOnly("이제부터는 ${mapAppWithParticle(app)} 안내해 드립니다.")
             return
         }
-        voice.speakThen("다음부터는 ${mapAppWithParticle(app)} 안내해 드립니다.") {
-            openMap(destination, ui.pendingMode, app)
-        }
+        speakOnly("다음부터는 ${mapAppWithParticle(app)} 안내해 드립니다.")
+        openMap(destination, ui.pendingMode, app)
     }
 
     /** 화면의 지도 변경 버튼·"지도 변경" 발화 → 어떤 지도인지 묻습니다. */
@@ -1251,17 +1256,44 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- 외부 앱
 
+    /** 찾은 목적지 좌표. */
+    private data class DestinationPoint(val lat: Double, val lng: Double)
+
+    /** 좌표를 찾는 데 기다리는 시간. 넘으면 좌표 없이 지도 앱을 엽니다. */
+    private val coordinateTimeoutMs = 1500L
+
+    /** 지도 열기 작업. 새 요청이 들어오면 이전 좌표 조회는 취소합니다. */
+    private var mapOpenJob: Job? = null
+
     /**
      * 고른 지도 앱으로 길안내를 엽니다.
-     * - NAVER: nmap://route/walk·public → nmap://search
-     * - KAKAO: kakaomap://search
-     * - TMAP: tmap://search
-     * - GOOGLE: google.navigation → geo:
-     * 고른 앱이 기기에 없으면 토스트로 알리고 기본 지도(geo:)로 넘어갑니다.
+     * 목적지 좌표를 먼저 찾아(최대 1.5초) 지도 앱의 길찾기 화면으로 바로 들어갑니다.
+     * 좌표를 못 찾으면 이름만 넘기는 기존 주소로 넘어갑니다.
      */
     fun openMap(destination: String, mode: TravelMode, preferred: PreferredMapApp? = store.preferredMapApp()) {
         val target = preferred ?: PreferredMapApp.GOOGLE
-        for (raw in mapAppUris(target, destination, mode)) {
+        mapOpenJob?.cancel()
+        mapOpenJob = uiScope.launch {
+            val point = findDestinationPoint(destination)
+            openMapNow(target, destination, mode, point)
+        }
+    }
+
+    /**
+     * 지도 앱을 실제로 실행합니다.
+     * - NAVER: nmap://route/walk·public (dlat·dlng 포함) → 이름만 넘기는 길찾기 → nmap://search
+     * - KAKAO: kakaomap://route?ep=lat,lng&by=FOOT·PUBLICTRANSIT → kakaomap://search
+     * - TMAP: tmap://route?goalname·goalx·goaly → tmap://search
+     * - GOOGLE: google.navigation → geo:
+     * 고른 앱이 기기에 없으면 토스트로 알리고 기본 지도(geo:)로 넘어갑니다.
+     */
+    private fun openMapNow(
+        target: PreferredMapApp,
+        destination: String,
+        mode: TravelMode,
+        point: DestinationPoint?
+    ) {
+        for (raw in mapAppUris(target, destination, mode, point)) {
             if (launchUri(raw)) return
         }
 
@@ -1270,7 +1302,7 @@ class MainActivity : ComponentActivity() {
             val message = "${target.label}${subjectParticle(target.label)} 설치되어 있지 않아 기본 지도로 엽니다."
             ui.notice = message
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-            for (raw in mapAppUris(PreferredMapApp.GOOGLE, destination, mode)) {
+            for (raw in mapAppUris(PreferredMapApp.GOOGLE, destination, mode, point)) {
                 if (launchUri(raw)) return
             }
             if (launchUri("geo:0,0?q=${Uri.encode(destination)}")) return
@@ -1278,22 +1310,101 @@ class MainActivity : ComponentActivity() {
         announce("지도 앱을 찾지 못했어요. 화면의 경로 안내를 확인해 주세요.")
     }
 
+    /**
+     * 목적지의 위·경도. 기기 Geocoder 를 먼저 쓰고, 실패하면 OpenStreetMap Nominatim 을 씁니다.
+     * 좌표 조회가 1.5초를 넘기면 기다리지 않고 null 을 돌려줍니다(지도 앱을 먼저 엽니다).
+     */
+    private suspend fun findDestinationPoint(destination: String): DestinationPoint? {
+        val query = destination.trim()
+        if (query.isEmpty()) return null
+        // Geocoder·네트워크는 응답을 기다리는 동안 취소가 잘 먹지 않으므로,
+        // 따로 띄운 작업에 맡기고 정해진 시간만 기다립니다.
+        val deferred = CompletableDeferred<DestinationPoint?>()
+        val job = uiScope.launch(Dispatchers.IO) {
+            deferred.complete(
+                runCatching { geocodeWithDevice(query) ?: geocodeWithNominatim(query) }.getOrNull()
+            )
+        }
+        val point = withTimeoutOrNull(coordinateTimeoutMs) { deferred.await() }
+        job.cancel()
+        return point
+    }
+
+    @Suppress("DEPRECATION")
+    private fun geocodeWithDevice(query: String): DestinationPoint? = runCatching {
+        if (!Geocoder.isPresent()) return@runCatching null
+        Geocoder(this, Locale.KOREAN).getFromLocationName(query, 1)
+            ?.firstOrNull()
+            ?.let { DestinationPoint(it.latitude, it.longitude) }
+    }.getOrNull()
+
+    /** OpenStreetMap Nominatim 공개 검색 (인증키 없이, 대한민국만). */
+    private fun geocodeWithNominatim(query: String): DestinationPoint? = runCatching {
+        val address = "https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=kr&q=" +
+            URLEncoder.encode(query, "UTF-8")
+        val connection = URL(address).openConnection() as HttpURLConnection
+        connection.connectTimeout = 600
+        connection.readTimeout = 700
+        connection.setRequestProperty("User-Agent", "GilannaeAndroid/${BuildConfig.VERSION_NAME} (com.gilannae.app)")
+        try {
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return@runCatching null
+            val body = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val results = JSONArray(body)
+            if (results.length() == 0) return@runCatching null
+            val first = results.getJSONObject(0)
+            DestinationPoint(first.getString("lat").toDouble(), first.getString("lon").toDouble())
+        } finally {
+            connection.disconnect()
+        }
+    }.getOrNull()
+
     /** 지도 앱별로 시도할 주소 목록. 설치 여부는 [launchUri] 에서 확인합니다. */
-    private fun mapAppUris(app: PreferredMapApp, destination: String, mode: TravelMode): List<String> {
+    private fun mapAppUris(
+        app: PreferredMapApp,
+        destination: String,
+        mode: TravelMode,
+        point: DestinationPoint? = null
+    ): List<String> {
         val query = Uri.encode(destination)
         val appName = Uri.encode(packageName)
+        val walk = mode == TravelMode.WALK
+        val lat = point?.lat
+        val lng = point?.lng
+        val withPoint = lat != null && lng != null
         return when (app) {
-            PreferredMapApp.NAVER -> listOf(
-                if (mode == TravelMode.WALK) {
-                    "nmap://route/walk?dname=$query&appname=$appName"
-                } else {
-                    "nmap://route/public?dname=$query&appname=$appName"
-                },
-                "nmap://search?query=$query&appname=$appName"
-            )
-            PreferredMapApp.KAKAO -> listOf("kakaomap://search?q=$query")
-            PreferredMapApp.TMAP -> listOf("tmap://search?name=$query")
-            PreferredMapApp.GOOGLE -> listOf("google.navigation:q=$query", "geo:0,0?q=$query")
+            PreferredMapApp.NAVER -> buildList {
+                // dlat·dlng 를 함께 넘겨야 네이버 지도가 목적지를 다시 고르게 하지 않고
+                // 현위치 → 목적지 길찾기 화면으로 바로 들어갑니다.
+                if (withPoint) {
+                    val routeType = if (walk) "walk" else "public"
+                    add("nmap://route/$routeType?dlat=$lat&dlng=$lng&dname=$query&appname=$appName")
+                }
+                add(
+                    if (walk) "nmap://route/walk?dname=$query&appname=$appName"
+                    else "nmap://route/public?dname=$query&appname=$appName"
+                )
+                add("nmap://search?query=$query&appname=$appName")
+            }
+            PreferredMapApp.KAKAO -> buildList {
+                if (withPoint) {
+                    add("kakaomap://route?ep=$lat,$lng&by=${if (walk) "FOOT" else "PUBLICTRANSIT"}")
+                }
+                add("kakaomap://search?q=$query")
+            }
+            PreferredMapApp.TMAP -> buildList {
+                if (withPoint) {
+                    add("tmap://route?goalname=$query&goalx=$lng&goaly=$lat")
+                }
+                add("tmap://search?name=$query")
+            }
+            PreferredMapApp.GOOGLE -> buildList {
+                if (withPoint) {
+                    add(if (walk) "google.navigation:q=$lat,$lng&mode=w" else "google.navigation:q=$lat,$lng")
+                    add("geo:$lat,$lng?q=$query")
+                }
+                add("google.navigation:q=$query")
+                add("geo:0,0?q=$query")
+            }
         }
     }
 
