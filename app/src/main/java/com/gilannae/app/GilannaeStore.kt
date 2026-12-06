@@ -120,6 +120,7 @@ class GilannaeStore(context: Context) {
         private const val KEY_VITALS_SEEDED = "vitals_seeded"
         private const val KEY_FAMILY_VITALS_LINKED = "family_vitals_linked"
         private const val KEY_PREFERRED_MAP = "preferred_map_app"
+        private const val KEY_CUSTOM_TAGO_KEY = "custom_tago_key"
 
         /** 기기에 보관하는 최근 측정 기록 수 */
         const val MAX_VITALS = 30
@@ -150,6 +151,26 @@ class GilannaeStore(context: Context) {
     fun setPreferredMapApp(app: PreferredMapApp) {
         prefs.edit().putString(KEY_PREFERRED_MAP, app.name).apply()
     }
+
+    // --------------------------------------------------- 공공데이터 인증키
+
+    /**
+     * 사용자가 화면에서 직접 넣은 공공데이터 인증키. 없으면 null.
+     * (앱을 빌드할 때 넣은 키는 BuildConfig.TAGO_API_KEY 에 있고, 이 값이 있으면 그 키를 대신 씁니다.)
+     */
+    fun customTagoKey(): String? =
+        prefs.getString(KEY_CUSTOM_TAGO_KEY, null)?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** 빈 값으로 저장하면 직접 넣은 키를 지우고 빌드에 넣은 키를 씁니다. */
+    fun setCustomTagoKey(key: String?) {
+        val cleaned = key?.trim().orEmpty()
+        prefs.edit().apply {
+            if (cleaned.isEmpty()) remove(KEY_CUSTOM_TAGO_KEY) else putString(KEY_CUSTOM_TAGO_KEY, cleaned)
+        }.apply()
+    }
+
+    /** 실제 조회에 쓰는 인증키 (직접 넣은 키 → 빌드에 넣은 키 순서). */
+    fun tagoApiKey(): String = customTagoKey() ?: BuildConfig.TAGO_API_KEY.trim()
 
     // ------------------------------------------------------------ 병원
 

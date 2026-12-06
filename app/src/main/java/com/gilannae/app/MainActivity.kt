@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DirectionsBus
 import androidx.compose.material.icons.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.HealthAndSafety
@@ -41,12 +42,15 @@ import androidx.compose.material.icons.filled.Medication
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Train
 import androidx.compose.material.icons.filled.VolunteerActivism
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -69,7 +73,16 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 private val Green = Color(0xFF287A55)
 private val Pale = Color(0xFFEAF4EE)
@@ -90,6 +103,38 @@ class GilannaeUiState {
     /** 길안내에 쓸 지도 앱. 아직 고르지 않았으면 null */
     var preferredMapApp by mutableStateOf<PreferredMapApp?>(null)
     var mapAppDialogOpen by mutableStateOf(false)
+
+    // ---------------------------------------------- 실시간 대중교통 (v0.6.0)
+
+    /** 실시간 정보를 받아 오는 중인지 */
+    var transitLoading by mutableStateOf(false)
+
+    /** 지하철 이번 차·다음 차·막차 */
+    var subwayInfo by mutableStateOf<SubwayTransitInfo?>(null)
+
+    /** 지하철 시간표를 받아 온 시각(0시부터 몇 분). "몇 분 뒤"를 셀 때 씁니다. */
+    var transitFetchedMinute by mutableStateOf(0)
+
+    /** 버스 정류소 후보(이름으로 찾은 것) */
+    var busCandidates by mutableStateOf<List<BusStop>>(emptyList())
+
+    /** 지금 보고 있는 버스 정류소 */
+    var selectedBusStop by mutableStateOf<BusStop?>(null)
+
+    /** 그 정류소에 오는 버스 */
+    var busArrivals by mutableStateOf<BusStopArrivals?>(null)
+
+    /** 실시간 정보를 받지 못했을 때 보여 줄 안내 */
+    var transitNotice by mutableStateOf("")
+
+    /** 실시간 정보를 받아 온 시각 (예: 오후 8:48) */
+    var transitUpdatedAt by mutableStateOf("")
+
+    /** 인증키 입력 창을 열어 둘지 */
+    var tagoKeyDialogOpen by mutableStateOf(false)
+
+    /** 인증키 입력 창의 글자 */
+    var tagoKeyDraft by mutableStateOf("")
 
     var listening by mutableStateOf(false)
     var speaking by mutableStateOf(false)
@@ -139,6 +184,13 @@ class MainActivity : ComponentActivity() {
     private lateinit var family: FamilyNotificationHelper
 
     private var pendingVoiceAction: (() -> Unit)? = null
+
+    /** 실시간 대중교통 조회용 (화면 밖에서 받아 와 결과만 화면 상태에 옮깁니다) */
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var transitJob: Job? = null
+
+    /** 같은 목적지·이동수단에 대해 막차 안내를 이미 읽었는지 기억 */
+    private var transitWarnedFor: String? = null
 
     /** 대화 단계: 목적지·이동수단 되묻기, 지도 앱 고르기, 병원·약 등록 슬롯 채우기 */
     private enum class Stage { IDLE, DESTINATION, TRAVEL_MODE, PREFERRED_MAP, HOSPITAL_NAME, MED_NAME, MED_DATE, MED_DAYS }
@@ -238,6 +290,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         voice.shutdown()
+        transitJob?.cancel()
+        uiScope.cancel()
         super.onDestroy()
     }
 
@@ -473,6 +527,13 @@ class MainActivity : ComponentActivity() {
         ui.pendingMode = mode
         ui.page = "route"
 
+        // 목적지가 바뀌면 실시간 정보도 새로 받습니다.
+        ui.selectedBusStop = null
+        ui.subwayInfo = null
+        ui.busArrivals = null
+        ui.busCandidates = emptyList()
+        refreshTransit()
+
         val preferred = store.preferredMapApp()
         if (preferred == null) {
             stage = Stage.PREFERRED_MAP
@@ -535,7 +596,160 @@ class MainActivity : ComponentActivity() {
     fun changeMode(mode: TravelMode) {
         ui.mode = mode
         ui.pendingMode = mode
+        if (mode == TravelMode.WALK) {
+            transitJob?.cancel()
+            ui.transitLoading = false
+        } else {
+            refreshTransit()
+        }
         speakOnly("${ui.destination}까지 ${spokenModeLabel(mode)} 가는 길로 다시 안내합니다.")
+    }
+
+    // ------------------------------------------------- 실시간 대중교통 (v0.6.0)
+
+    /**
+     * 가는 길 화면에서 지하철 이번 차·다음 차·막차와 버스 도착정보를 받아 옵니다.
+     * 인터넷이 없거나 인증키·서비스에 문제가 있어도 앱은 멈추지 않고 안내 문구만 보여 줍니다.
+     */
+    fun refreshTransit() {
+        val destination = ui.destination.trim()
+        val mode = ui.mode
+        if (destination.isEmpty() || mode == TravelMode.WALK) {
+            ui.transitLoading = false
+            return
+        }
+
+        transitJob?.cancel()
+        ui.transitLoading = true
+        ui.transitNotice = ""
+
+        val wantSubway = mode == TravelMode.SUBWAY || mode == TravelMode.TRANSIT
+        val wantBus = mode == TravelMode.BUS || mode == TravelMode.TRANSIT
+        val api = PublicTransitApi(store.tagoApiKey())
+        val appContext = applicationContext
+        val keepStop = ui.selectedBusStop
+        val fetchedAt = LocalDateTime.now()
+        val fetchedMinute = fetchedAt.hour * 60 + fetchedAt.minute
+
+        transitJob = uiScope.launch {
+            val subwayOutcome: TransitOutcome<SubwayTransitInfo>? = if (wantSubway) {
+                withContext(Dispatchers.IO) { api.subwayInfo(destination, fetchedAt) }
+            } else {
+                null
+            }
+            if (!isActive) return@launch
+
+            val candidates: List<BusStop> = if (wantBus) {
+                withContext(Dispatchers.IO) {
+                    PublicTransitApi.searchBusStops(appContext, destination, limit = 3)
+                }
+            } else {
+                emptyList()
+            }
+            val stop = keepStop?.takeIf { kept -> candidates.any { it.id == kept.id } }
+                ?: candidates.firstOrNull()
+
+            val busOutcome: TransitOutcome<BusStopArrivals>? = if (wantBus && stop != null) {
+                withContext(Dispatchers.IO) { api.busArrivals(appContext, stop) }
+            } else {
+                null
+            }
+            if (!isActive) return@launch
+
+            ui.transitLoading = false
+            ui.transitFetchedMinute = fetchedMinute
+            ui.transitUpdatedAt = PublicTransitApi.clockText(fetchedMinute)
+            ui.busCandidates = candidates
+            ui.selectedBusStop = stop
+
+            val notices = mutableListOf<String>()
+
+            when (subwayOutcome) {
+                is TransitOutcome.Ok -> ui.subwayInfo = subwayOutcome.data
+                is TransitOutcome.Fail -> {
+                    ui.subwayInfo = null
+                    notices.add(subwayOutcome.message)
+                }
+                null -> Unit
+            }
+
+            if (wantBus) {
+                when (busOutcome) {
+                    is TransitOutcome.Ok -> ui.busArrivals = busOutcome.data
+                    is TransitOutcome.Fail -> {
+                        ui.busArrivals = null
+                        notices.add(busOutcome.message)
+                    }
+                    null -> {
+                        ui.busArrivals = null
+                        if (candidates.isEmpty() && mode == TravelMode.BUS) {
+                            notices.add("'$destination' 이름으로 부천시 버스 정류소를 찾지 못했어요. 정류소 이름을 조금 더 자세히 말씀해 주세요.")
+                        }
+                    }
+                }
+            } else {
+                ui.busArrivals = null
+            }
+
+            ui.transitNotice = notices.distinct().joinToString("\n")
+            announceLastTransitIfNeeded()
+        }
+    }
+
+    /** 버스 정류소를 다른 곳으로 바꿉니다. */
+    fun selectBusStop(stop: BusStop) {
+        if (ui.selectedBusStop?.id == stop.id) return
+        ui.selectedBusStop = stop
+        ui.busArrivals = null
+        ui.transitLoading = true
+        val api = PublicTransitApi(store.tagoApiKey())
+        val appContext = applicationContext
+        transitJob?.cancel()
+        transitJob = uiScope.launch {
+            val outcome = withContext(Dispatchers.IO) { api.busArrivals(appContext, stop) }
+            if (!isActive) return@launch
+            ui.transitLoading = false
+            when (outcome) {
+                is TransitOutcome.Ok -> ui.busArrivals = outcome.data
+                is TransitOutcome.Fail -> {
+                    ui.busArrivals = null
+                    ui.transitNotice = outcome.message
+                }
+            }
+        }
+    }
+
+    /** 막차가 30분 안이면 소리로도 알려 줍니다. (같은 목적지에서는 한 번만) */
+    private fun announceLastTransitIfNeeded() {
+        var speech: String? = null
+        val info = ui.subwayInfo
+        val direction = info?.lastSoonDirection
+        if (info != null && direction != null) {
+            val tail = direction.minutesToLast?.takeIf { it > 0 }?.let { "막차까지 ${it}분 남았습니다." }
+                ?: "오늘 마지막 차입니다."
+            speech = "오늘 마지막 교통수단이 곧 도착합니다. ${info.station.displayName} ${direction.titleText} $tail"
+        } else if (ui.mode == TravelMode.BUS && ui.busArrivals?.routes.isNullOrEmpty() && ui.busArrivals != null) {
+            speech = "오늘 마지막 교통수단이 곧 도착합니다. 지금은 오는 버스가 없어요. 막차가 지났을 수 있습니다."
+        }
+        if (speech == null) return
+        val key = "${ui.destination}|${ui.mode.name}|${LocalDate.now()}"
+        if (transitWarnedFor == key) return
+        transitWarnedFor = key
+        speakOnly(speech)
+    }
+
+    fun openTagoKeyDialog() {
+        ui.tagoKeyDraft = store.customTagoKey().orEmpty()
+        ui.tagoKeyDialogOpen = true
+    }
+
+    /** 인증키를 기기에 저장하고 바로 다시 조회합니다. 빈 값이면 빌드에 넣은 키로 돌아갑니다. */
+    fun saveTagoKey(key: String) {
+        store.setCustomTagoKey(key)
+        ui.tagoKeyDialogOpen = false
+        ui.tagoKeyDraft = ""
+        ui.notice = if (key.isBlank()) "인증키를 지우고 기본 키로 돌아갔어요." else "인증키를 이 기기에 저장했어요."
+        refreshTransit()
     }
 
     fun goHome() {
@@ -954,6 +1168,9 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onSpeakAgain = { activity.startVoiceSession() },
                     onOpenMap = { activity.openMap(ui.destination, ui.mode) },
                     onChangeMapApp = activity::openMapAppPicker,
+                    onRefreshTransit = activity::refreshTransit,
+                    onSelectBusStop = activity::selectBusStop,
+                    onOpenTagoKey = activity::openTagoKeyDialog,
                     onBack = activity::goHome
                 )
                 "navigation" -> NavigationScreen(
@@ -1025,6 +1242,15 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     current = ui.preferredMapApp,
                     onPick = activity::selectPreferredMap,
                     onDismiss = { ui.mapAppDialogOpen = false }
+                )
+            }
+
+            if (ui.tagoKeyDialogOpen) {
+                TagoKeyDialog(
+                    draft = ui.tagoKeyDraft,
+                    onDraftChange = { ui.tagoKeyDraft = it },
+                    onSave = { activity.saveTagoKey(ui.tagoKeyDraft) },
+                    onDismiss = { ui.tagoKeyDialogOpen = false }
                 )
             }
 
@@ -1449,6 +1675,9 @@ private fun RouteScreen(
     onSpeakAgain: () -> Unit,
     onOpenMap: () -> Unit,
     onChangeMapApp: () -> Unit,
+    onRefreshTransit: () -> Unit,
+    onSelectBusStop: (BusStop) -> Unit,
+    onOpenTagoKey: () -> Unit,
     onBack: () -> Unit
 ) {
     ScreenColumn(title = "가는 길 안내", onBack = onBack) {
@@ -1487,6 +1716,17 @@ private fun RouteScreen(
             }
         }
         Spacer(Modifier.height(16.dp))
+
+        // 대중교통·버스·지하철을 고르면 실시간 이번 차·막차 정보를 먼저 보여 줍니다.
+        if (ui.mode != TravelMode.WALK) {
+            TransitCards(
+                ui = ui,
+                onRefresh = onRefreshTransit,
+                onSelectBusStop = onSelectBusStop,
+                onOpenTagoKey = onOpenTagoKey
+            )
+            Spacer(Modifier.height(16.dp))
+        }
 
         routeSteps(ui.destination, ui.mode).forEachIndexed { index, step ->
             Card(
@@ -1563,6 +1803,324 @@ private fun RouteScreen(
             color = Color.Gray
         )
     }
+}
+
+// ===================================================== 실시간 대중교통 카드
+
+@Composable
+private fun TransitCards(
+    ui: GilannaeUiState,
+    onRefresh: () -> Unit,
+    onSelectBusStop: (BusStop) -> Unit,
+    onOpenTagoKey: () -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text("실시간 안내", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+            if (ui.transitUpdatedAt.isNotEmpty()) {
+                Text(
+                    "${ui.transitUpdatedAt} 기준 · 오늘은 ${PublicTransitApi.dailyTypeLabel()} 시간표예요",
+                    fontSize = 13.sp,
+                    color = Color.Gray
+                )
+            }
+        }
+        OutlinedButton(
+            onClick = onRefresh,
+            shape = RoundedCornerShape(20.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+        ) {
+            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("새로고침", fontSize = 14.sp)
+        }
+    }
+    Spacer(Modifier.height(8.dp))
+
+    if (ui.transitLoading) {
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp, color = Green)
+            Spacer(Modifier.width(10.dp))
+            Text("실시간 정보를 받아 오는 중이에요…", fontSize = 16.sp, color = Ink)
+        }
+        Spacer(Modifier.height(6.dp))
+    }
+
+    ui.subwayInfo?.let { info ->
+        SubwayInfoCard(info = info, nowMinute = ui.transitFetchedMinute)
+        Spacer(Modifier.height(10.dp))
+    }
+
+    if (ui.mode == TravelMode.BUS || ui.selectedBusStop != null || ui.busCandidates.isNotEmpty()) {
+        BusInfoCard(ui = ui, onSelectBusStop = onSelectBusStop)
+        Spacer(Modifier.height(10.dp))
+    }
+
+    if (ui.transitNotice.isNotBlank()) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(containerColor = AlertBg)
+        ) {
+            Text(
+                ui.transitNotice,
+                fontSize = 15.sp,
+                color = Color(0xFF7A4B00),
+                modifier = Modifier.padding(14.dp)
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+    }
+
+    TextButton(onClick = onOpenTagoKey, contentPadding = PaddingValues(0.dp)) {
+        Text("실시간 정보 인증키 설정", fontSize = 13.sp, color = Color.Gray)
+    }
+}
+
+@Composable
+private fun SubwayInfoCard(info: SubwayTransitInfo, nowMinute: Int) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Pale)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Train, contentDescription = null, tint = Green, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("지하철 · ${info.dailyTypeLabel} 시간표", fontSize = 15.sp, color = Green)
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(info.station.titleText, fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Green)
+            Text(info.headlineText(nowMinute), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+
+            val warning = info.lastSoonDirection
+            if (warning != null) {
+                Spacer(Modifier.height(10.dp))
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = AlertBg)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Text(
+                            "이 교통수단이 오늘 마지막 차입니다!",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Red
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            "${warning.titleText} · ${warning.lastSoonText}",
+                            fontSize = 16.sp,
+                            color = Red
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            info.directions.forEachIndexed { index, direction ->
+                if (index > 0) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("────────────", fontSize = 12.sp, color = Color(0xFFBBD2C5))
+                    Spacer(Modifier.height(6.dp))
+                }
+                SubwayDirectionBlock(direction = direction, nowMinute = nowMinute)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubwayDirectionBlock(direction: SubwayDirection, nowMinute: Int) {
+    val nextRelative = direction.nextMinutes?.minus(nowMinute)
+    val afterNextRelative = direction.afterNextMinutes?.minus(nowMinute)
+
+    Text(
+        direction.titleText,
+        fontSize = 17.sp,
+        fontWeight = FontWeight.Bold,
+        color = Green
+    )
+    Spacer(Modifier.height(2.dp))
+
+    TransitTimeRow(
+        label = "이번 열차",
+        value = when {
+            direction.nextMinutes == null -> "없어요"
+            nextRelative != null && nextRelative <= 0 -> "${PublicTransitApi.clockText(direction.nextMinutes)} · 곧 출발"
+            else -> "${PublicTransitApi.clockText(direction.nextMinutes)} · ${nextRelative}분 후"
+        },
+        emphasize = true,
+        valueColor = if (direction.isLastSoon) Red else Ink
+    )
+    TransitTimeRow(
+        label = "다음 열차",
+        value = direction.afterNextMinutes?.let { PublicTransitApi.clockText(it) + " · ${afterNextRelative}분 후" } ?: "없어요"
+    )
+    TransitTimeRow(
+        label = "오늘 막차",
+        value = direction.lastMinutes?.let { PublicTransitApi.clockText(it) } ?: "없어요",
+        valueColor = if (direction.isLastSoon) Red else Ink
+    )
+}
+
+@Composable
+private fun TransitTimeRow(
+    label: String,
+    value: String,
+    emphasize: Boolean = false,
+    valueColor: Color = Ink
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 15.sp, color = Color.Gray, modifier = Modifier.width(80.dp))
+        Text(
+            value,
+            fontSize = if (emphasize) 24.sp else 18.sp,
+            fontWeight = if (emphasize) FontWeight.Bold else FontWeight.Medium,
+            color = valueColor
+        )
+    }
+}
+
+@Composable
+private fun BusInfoCard(ui: GilannaeUiState, onSelectBusStop: (BusStop) -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.DirectionsBus, contentDescription = null, tint = Green, modifier = Modifier.size(22.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("버스 · 부천시 정류소", fontSize = 15.sp, color = Green)
+            }
+            Spacer(Modifier.height(4.dp))
+
+            val stop = ui.selectedBusStop
+            if (stop == null) {
+                Text("정류소를 찾지 못했어요", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+            } else {
+                Text(stop.name, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
+                if (stop.arsNo.isNotBlank()) {
+                    Text("정류소 번호 ${stop.arsNo}", fontSize = 13.sp, color = Color.Gray)
+                }
+                Spacer(Modifier.height(6.dp))
+
+                val arrivals = ui.busArrivals
+                if (arrivals == null) {
+                    if (!ui.transitLoading) {
+                        Text("버스 도착 정보를 받지 못했어요", fontSize = 16.sp, color = Ink)
+                    }
+                } else if (arrivals.routes.isEmpty()) {
+                    Text("지금은 오는 버스가 없어요", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Red)
+                    Text("오늘 막차가 지났을 수 있어요", fontSize = 15.sp, color = Color.Gray)
+                } else {
+                    arrivals.routes.forEach { route ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "${route.routeNo}번",
+                                fontSize = 21.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Green,
+                                modifier = Modifier.width(86.dp)
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(route.first.minutesText(), fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+                                val detail = buildString {
+                                    if (route.first.remainingStops > 0) append("${route.first.remainingStops}정류장 전")
+                                    route.second?.let {
+                                        if (isNotEmpty()) append(" · ")
+                                        append("다음 ${it.minutesText()}")
+                                    }
+                                }
+                                if (detail.isNotEmpty()) {
+                                    Text(detail, fontSize = 13.sp, color = Color.Gray)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (ui.busCandidates.size > 1) {
+                Spacer(Modifier.height(6.dp))
+                Text("다른 정류장으로 보기", fontSize = 13.sp, color = Color.Gray)
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ui.busCandidates.forEach { candidate ->
+                        val selected = candidate.id == ui.selectedBusStop?.id
+                        OutlinedButton(
+                            onClick = { onSelectBusStop(candidate) },
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            border = null
+                        ) {
+                            Text(
+                                (if (selected) "✓ " else "") + candidate.name,
+                                fontSize = 13.sp,
+                                color = if (selected) Green else Ink
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TagoKeyDialog(
+    draft: String,
+    onDraftChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("공공데이터 인증키", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column {
+                Text(
+                    "공공데이터포털에서 받은 인증키를 넣으면 실시간 이번 차·막차를 볼 수 있어요.\n입력한 키는 이 기기에만 저장됩니다.",
+                    fontSize = 14.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = onDraftChange,
+                    singleLine = true,
+                    label = { Text("인증키") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("비워 두고 저장하면 기본 키로 돌아갑니다.", fontSize = 12.sp, color = Color.Gray)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onSave) { Text("저장", fontSize = 17.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("취소", fontSize = 17.sp) }
+        }
+    )
 }
 
 @Composable

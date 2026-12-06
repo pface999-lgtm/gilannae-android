@@ -19,6 +19,45 @@
 패키지: `com.gilannae.app` · compileSdk 35 · minSdk 26 (Android 8.0) · targetSdk 35
 UI: Jetpack Compose(BOM 2025.02.00), 초록색 `#287A55`, 큰 글씨·큰 버튼
 
+## v0.6.0 실시간 대중교통 (공공데이터포털 TAGO)
+
+경로 화면에서 **대중교통 / 버스 / 지하철**을 고르면 실시간 정보 카드가 먼저 나옵니다.
+
+- **지하철**: 목적지 이름으로 역을 찾고(`SubwayInfo/GetKwrdFndSubwaySttnList`), 오늘 요일(평일 `01` / 토 `02` / 일 `03`) 시간표
+  (`SubwayInfo/GetSubwaySttnAcctoSchdulList`)에서 **이번 열차 · 다음 열차 · 오늘 막차**를 상행·하행 각각 계산합니다.
+  - 막차까지 30분 이내이거나 오늘 남은 열차가 없으면 `이 교통수단이 오늘 마지막 차입니다!` 경고 카드를 띄우고
+    TTS로 `오늘 마지막 교통수단이 곧 도착합니다`라고 한 번 안내합니다.
+  - 병원처럼 역이 없는 목적지는 가장 가까운 역으로 안내합니다(예: 순천향대 병원 → 부천시청역).
+- **버스**: 앱에 넣어 둔 부천시 정류소 목록(`app/src/main/assets/bus_stops_bucheon.csv`, 1,155곳)에서 이름으로 정류소를 찾고
+  `ArvlInfoInqireService/getSttnAcctoArvlPrearngeInfoList`(cityCode `31050`)로 도착 예정 버스를 보여 줍니다.
+  정류소 목록 출처: 국토교통부_전국 버스정류장 위치정보(공공데이터포털, 2024-10-28 수집분 · 이용허락 제한 없음).
+- 인터넷이 없거나, 인증키가 없거나, 활용신청이 안 된 서비스면 **앱은 멈추지 않고** 안내 문구만 보여 줍니다.
+
+### 인증키 (깃에 올리지 않음)
+
+공공데이터포털 일반 인증키(Decoding)는 `local.properties`에만 두고, 빌드할 때 `BuildConfig.TAGO_API_KEY`로 APK 안에 들어갑니다.
+`local.properties`는 `.gitignore`에 있어 저장소에는 올라가지 않습니다.
+
+```properties
+# local.properties (커밋 금지)
+sdk.dir=/path/to/android-sdk
+TAGO_API_KEY=발급받은_일반_인증키
+```
+
+`app/build.gradle.kts`는 위 값이 없으면 빈 문자열을 넣습니다. 화면(경로 → 실시간 안내 → 인증키 설정)에서 기기별로 키를 바꿀 수도 있고,
+바꾼 키는 그 기기의 SharedPreferences 에만 저장됩니다(`GilannaeStore.customTagoKey`).
+
+### 2026-12-06 기준 확인된 TAGO 서비스
+
+| 서비스 | 결과 |
+| --- | --- |
+| `SubwayInfo` (지하철정보) | 정상 (역 검색 · 역별 시간표) |
+| `ArvlInfoInqireService` (버스도착정보 · 도시코드) | 정상 |
+| `BusSttnInfoInqireService` (버스정류소정보) | `SERVICE_KEY_IS_NOT_REGISTERED_ERROR` (30) — 활용신청 필요 |
+| `BusRouteInfoInqireService` (버스노선정보) | `SERVICE_KEY_IS_NOT_REGISTERED_ERROR` (30) — 활용신청 필요 |
+
+그래서 정류소 이름 검색은 API 대신 앱에 넣은 부천시 정류소 목록으로 처리합니다.
+
 ---
 
 ## 1. 새로 추가된 파일

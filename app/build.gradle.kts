@@ -1,8 +1,23 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+/**
+ * 공공데이터포털 인증키는 local.properties(깃에 올리지 않음)에만 두고, 컴파일할 때 APK 안에 넣습니다.
+ * 키가 없으면 빈 문자열이 들어가고, 앱은 "인증키가 없어요" 안내만 보여 줍니다.
+ */
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+val tagoApiKey: String =
+    (localProperties.getProperty("TAGO_API_KEY") ?: System.getenv("TAGO_API_KEY") ?: "").trim()
 
 android {
     namespace = "com.gilannae.app"
@@ -12,11 +27,17 @@ android {
         applicationId = "com.gilannae.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.5.0"
+        versionCode = 6
+        versionName = "0.6.0"
+
+        buildConfigField("String", "TAGO_API_KEY", "\"$tagoApiKey\"")
+        buildConfigField("String", "TAGO_CITY_CODE", "\"31050\"")
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
