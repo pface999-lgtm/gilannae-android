@@ -1,0 +1,22 @@
+# Gradle / Android
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# IDE
+.idea/
+
+# OS
+.DS_Store
+
+# JVM
+hs_err_pid*.log
+
+# build sandbox / kotlin
+?/
+.kotlin/

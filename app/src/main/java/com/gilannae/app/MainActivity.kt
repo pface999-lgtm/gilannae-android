@@ -1,0 +1,2122 @@
+package com.gilannae.app
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DirectionsWalk
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Medication
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.VolunteerActivism
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.time.LocalDate
+
+private val Green = Color(0xFF287A55)
+private val Pale = Color(0xFFEAF4EE)
+private val Ink = Color(0xFF202522)
+private val Red = Color(0xFFB3261E)
+private val AlertBg = Color(0xFFFFF3E0)
+
+/** 화면 상태. Activity 가 값을 바꾸면 Compose 가 다시 그립니다. */
+class GilannaeUiState {
+    var page by mutableStateOf("home")
+    var signupRole by mutableStateOf("parent")
+
+    var destination by mutableStateOf("")
+    var mode by mutableStateOf(TravelMode.TRANSIT)
+    var pendingDestination by mutableStateOf<String?>(null)
+
+    var listening by mutableStateOf(false)
+    var speaking by mutableStateOf(false)
+    var wakeEnabled by mutableStateOf(false)
+    var notice by mutableStateOf("")
+    var lastHeard by mutableStateOf("")
+
+    var favoriteHospital by mutableStateOf<String?>(null)
+    var medications by mutableStateOf<List<Medication>>(emptyList())
+    var reminders by mutableStateOf<List<Medication>>(emptyList())
+
+    /** 워치·스마트링 혈압·맥박 기록 (최근 것이 앞) */
+    var vitals by mutableStateOf<List<VitalRecord>>(emptyList())
+    var familyVitalsLinked by mutableStateOf(false)
+
+    var birthYear by mutableStateOf(GilannaeStore.DEFAULT_BIRTH_YEAR)
+    var age by mutableStateOf(0)
+    var benefits by mutableStateOf<List<WelfareBenefit>>(emptyList())
+    var notReceivedCount by mutableStateOf(0)
+    var receivedCount by mutableStateOf(0)
+
+    var guardianName by mutableStateOf("")
+    var guardianPhone by mutableStateOf("")
+    var guardianSaved by mutableStateOf(false)
+
+    var familyRequests by mutableStateOf<List<FamilyRequest>>(emptyList())
+    var guardianDialogBenefit by mutableStateOf<WelfareBenefit?>(null)
+    var dialogGuardianName by mutableStateOf("")
+    var dialogGuardianPhone by mutableStateOf("")
+}
+
+class MainActivity : ComponentActivity() {
+
+    companion object {
+        const val EXTRA_WOKE_BY_VOICE = "com.gilannae.app.extra.WOKE_BY_VOICE"
+    }
+
+    val ui = GilannaeUiState()
+
+    private lateinit var voice: VoiceAssistantManager
+    private lateinit var store: GilannaeStore
+    private lateinit var welfare: WelfareRepository
+    private lateinit var family: FamilyNotificationHelper
+
+    private var pendingVoiceAction: (() -> Unit)? = null
+
+    /** 대화 단계: 목적지·이동수단 되묻기, 병원 등록, 약 등록 슬롯 채우기 */
+    private enum class Stage { IDLE, DESTINATION, TRAVEL_MODE, HOSPITAL_NAME, MED_NAME, MED_DATE, MED_DAYS }
+
+    private var stage = Stage.IDLE
+    private var retryCount = 0
+    private var medDraft = MedicationDraft()
+
+    private data class MedicationDraft(
+        val name: String? = null,
+        val prescribedDate: LocalDate? = null,
+        val daysSupply: Int? = null
+    )
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
+            val granted = grants[Manifest.permission.RECORD_AUDIO] == true || hasAudioPermission()
+            val action = pendingVoiceAction
+            pendingVoiceAction = null
+            if (granted) {
+                action?.invoke()
+            } else {
+                ui.wakeEnabled = VoiceWakeService.isEnabled(this)
+                ui.notice = "마이크 권한을 허용해야 음성 기능을 쓸 수 있어요. 설정 > 앱 > 길안내 > 권한에서 마이크를 허용해 주세요."
+            }
+        }
+
+    // ------------------------------------------------------------------ 생성
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        store = GilannaeStore(this)
+        welfare = WelfareRepository(this)
+        family = FamilyNotificationHelper(this)
+
+        store.seedSampleMedicationIfNeeded()
+        store.seedSampleVitalsIfNeeded()
+        refreshSavedData()
+        ui.wakeEnabled = VoiceWakeService.isEnabled(this)
+
+        voice = VoiceAssistantManager(this, object : VoiceAssistantManager.Listener {
+            override fun onListeningChanged(listening: Boolean) {
+                ui.listening = listening
+            }
+
+            override fun onSpeakingChanged(speaking: Boolean) {
+                ui.speaking = speaking
+            }
+
+            override fun onUserSpeech(text: String) {
+                ui.lastHeard = text
+                ui.notice = "들은 말: $text"
+                handleUtterance(text)
+            }
+
+            override fun onSpeechFailed(reason: String) {
+                ui.notice = reason
+                handleSpeechFailure(reason)
+            }
+
+            override fun onTtsStatus(message: String) {
+                ui.notice = message
+            }
+        })
+
+        setContent { GilannaeApp(ui = ui, activity = this@MainActivity) }
+
+        if (ui.wakeEnabled && hasAudioPermission()) {
+            VoiceWakeService.start(this)
+        }
+        if (savedInstanceState == null && isVoiceLaunch(intent)) {
+            intent.removeExtra(EXTRA_WOKE_BY_VOICE)
+            startVoiceSession(withReminder = true)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (isVoiceLaunch(intent)) {
+            intent.removeExtra(EXTRA_WOKE_BY_VOICE)
+            startVoiceSession(withReminder = true)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        VoiceWakeService.appInForeground = true
+    }
+
+    override fun onStop() {
+        VoiceWakeService.appInForeground = false
+        if (ui.wakeEnabled) VoiceWakeService.resume(this)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        voice.shutdown()
+        super.onDestroy()
+    }
+
+    private fun isVoiceLaunch(intent: Intent?): Boolean {
+        if (intent == null) return false
+        if (intent.getBooleanExtra(EXTRA_WOKE_BY_VOICE, false)) return true
+        return intent.action == Intent.ACTION_ASSIST || intent.action == "android.intent.action.VOICE_COMMAND"
+    }
+
+    // -------------------------------------------------------- 저장 데이터 새로고침
+
+    private fun refreshSavedData() {
+        ui.favoriteHospital = store.favoriteHospital()
+        ui.medications = store.medications()
+        ui.reminders = store.reminderMedications()
+        ui.vitals = store.vitals()
+        ui.familyVitalsLinked = store.isFamilyLinked()
+        ui.birthYear = store.birthYear()
+        ui.age = welfare.ageOf(ui.birthYear)
+        ui.benefits = welfare.benefitsFor(ui.birthYear)
+        ui.notReceivedCount = welfare.notReceived(ui.birthYear).size
+        ui.receivedCount = welfare.receivedCount(ui.birthYear)
+        ui.guardianSaved = family.hasGuardian()
+        ui.familyRequests = family.requests()
+        if (ui.guardianName.isBlank()) ui.guardianName = family.guardianName().orEmpty()
+        if (ui.guardianPhone.isBlank()) ui.guardianPhone = family.guardianPhone().orEmpty()
+    }
+
+    // --------------------------------------------------------------- 음성 대화
+
+    fun startVoiceSession(withReminder: Boolean = false) {
+        requestAudioThen {
+            retryCount = 0
+            stage = Stage.DESTINATION
+            ui.pendingDestination = null
+            ui.page = "home"
+            ui.notice = ""
+            ui.lastHeard = ""
+
+            val preface = if (withReminder) reminderPreface() else null
+            val prompt = if (preface != null) {
+                "$preface 필요하신 부분을 말씀해 주세요. 삐 소리 이후에 말씀하세요."
+            } else {
+                "네, 길안내입니다. 어디로 가실까요? 삐 소리 이후에 말씀해 주세요."
+            }
+            speakAndListen(prompt)
+        }
+    }
+
+    /** 약이 곧 떨어지는지, 받지 않은 혜택이 있는지 먼저 알려 줍니다. */
+    private fun reminderPreface(): String? {
+        val parts = mutableListOf<String>()
+
+        store.reminderMedications().forEach { med ->
+            val left = med.daysLeft()
+            val sentence = if (left > 0) {
+                "어르신, 드시는 ${med.name}${subjectParticle(med.name)} ${left}일 뒤에 떨어집니다. 병원에 들러 처방받으세요."
+            } else {
+                "어르신, 드시는 ${med.name}${subjectParticle(med.name)} 오늘 다 떨어집니다. 병원에 들러 처방받으세요."
+            }
+            parts.add(sentence)
+        }
+
+        val notReceived = welfare.notReceived(store.birthYear())
+        if (notReceived.isNotEmpty()) {
+            parts.add("받으실 수 있는 혜택 중 ${notReceived.size}건을 아직 받지 않으셨어요.")
+        }
+        return if (parts.isEmpty()) null else parts.joinToString(" ")
+    }
+
+    private fun speakAndListen(prompt: String) {
+        voice.speak(prompt) { voice.beepAndListen() }
+    }
+
+    private fun speakOnly(text: String) {
+        voice.speak(text, null)
+    }
+
+    private fun handleSpeechFailure(reason: String) {
+        if (retryCount >= 1) {
+            stage = Stage.IDLE
+            return
+        }
+        retryCount += 1
+        val prompt = when (stage) {
+            Stage.TRAVEL_MODE -> "$reason 대중교통으로 가실까요, 도보로 가실까요? 삐 소리 이후에 말씀하세요."
+            Stage.DESTINATION -> "$reason 다시 한 번 말씀해 주세요. 부천역까지 도보로 안내해줘, 처럼 말씀하시면 됩니다. 삐 소리 이후에 말씀하세요."
+            else -> return
+        }
+        speakAndListen(prompt)
+    }
+
+    private fun handleUtterance(raw: String) {
+        if (VoiceCommandParser.isCancel(raw)) {
+            cancelConversation()
+            return
+        }
+
+        // 슬롯 채우기 단계는 발화를 그대로 값으로 받습니다.
+        when (stage) {
+            Stage.HOSPITAL_NAME -> {
+                retryCount = 0
+                saveHospitalName(raw)
+                return
+            }
+            Stage.MED_NAME -> {
+                retryCount = 0
+                medDraft = medDraft.copy(name = raw.trim())
+                askMedicationDate()
+                return
+            }
+            Stage.MED_DATE -> {
+                val date = VoiceCommandParser.parseDate(raw)
+                if (date == null) {
+                    retryOrGiveUp(
+                        prompt = "날짜를 알아듣지 못했어요. 오늘이면 오늘이라고, 아니면 12월 1일처럼 말씀해 주세요. 삐 소리 이후에 말씀하세요.",
+                        giveUp = "약 등록을 멈췄어요. 다시 하시려면 약 등록이라고 말씀해 주세요."
+                    )
+                    return
+                }
+                retryCount = 0
+                medDraft = medDraft.copy(prescribedDate = date)
+                askMedicationDays()
+                return
+            }
+            Stage.MED_DAYS -> {
+                val days = VoiceCommandParser.parseDaysSupply(raw)
+                if (days == null || days <= 0) {
+                    retryOrGiveUp(
+                        prompt = "며칠치인지 알아듣지 못했어요. 30일치처럼 말씀해 주세요. 삐 소리 이후에 말씀하세요.",
+                        giveUp = "약 등록을 멈췄어요. 다시 하시려면 약 등록이라고 말씀해 주세요."
+                    )
+                    return
+                }
+                retryCount = 0
+                medDraft = medDraft.copy(daysSupply = days)
+                finishMedicationRegistration()
+                return
+            }
+            else -> Unit
+        }
+
+        when (val command = VoiceCommandParser.parse(raw)) {
+            is VoiceCommand.OpenPage -> openPage(command.page, command.label)
+            is VoiceCommand.FindRoute -> showRoute(command.destination, command.mode)
+            is VoiceCommand.DestinationOnly -> askTravelMode(command.destination)
+            is VoiceCommand.ModeOnly -> {
+                val pending = ui.pendingDestination
+                if (stage == Stage.TRAVEL_MODE && pending != null) {
+                    showRoute(pending, command.mode)
+                } else {
+                    stage = Stage.DESTINATION
+                    speakAndListen("어디로 가실까요? 부천역까지 대중교통으로 안내해줘, 처럼 목적지와 이동수단을 함께 말씀하셔도 됩니다. 삐 소리 이후에 말씀하세요.")
+                }
+            }
+            is VoiceCommand.HospitalRoute -> handleHospitalRoute(command.mode)
+            is VoiceCommand.RegisterHospital -> {
+                val name = command.hospitalName
+                if (name == null) askHospitalName() else saveHospitalName(name)
+            }
+            is VoiceCommand.RegisterMedication -> {
+                medDraft = MedicationDraft(command.name, command.prescribedDate, command.daysSupply)
+                continueMedicationRegistration()
+            }
+            VoiceCommand.Goodbye -> cancelConversation()
+            is VoiceCommand.Unknown -> {
+                if (retryCount >= 1) {
+                    stage = Stage.IDLE
+                    speakOnly("다시 말씀하시려면 화면의 음성 버튼을 눌러 주세요.")
+                } else {
+                    retryCount += 1
+                    speakAndListen("죄송해요, 잘 알아듣지 못했어요. 부천역까지 도보로 안내해줘, 처럼 말씀해 주세요. 삐 소리 이후에 말씀하세요.")
+                }
+            }
+        }
+    }
+
+    private fun retryOrGiveUp(prompt: String, giveUp: String) {
+        if (retryCount >= 1) {
+            stage = Stage.IDLE
+            speakOnly(giveUp)
+        } else {
+            retryCount += 1
+            speakAndListen(prompt)
+        }
+    }
+
+    private fun cancelConversation() {
+        stage = Stage.IDLE
+        medDraft = MedicationDraft()
+        retryCount = 0
+        voice.stopListening()
+        speakOnly("네, 알겠습니다. 필요하실 때 다시 길안내라고 불러 주세요.")
+    }
+
+    // ------------------------------------------------------------- 경로 안내
+
+    private fun askTravelMode(destination: String) {
+        stage = Stage.TRAVEL_MODE
+        ui.pendingDestination = destination
+        ui.destination = destination
+        ui.page = "home"
+        speakAndListen("$destination 가는 길을 찾았습니다. 대중교통으로 가실까요, 도보로 가실까요? 삐 소리 이후 말씀해 주세요.")
+    }
+
+    fun showRoute(destination: String, mode: TravelMode) {
+        ui.destination = destination
+        ui.mode = mode
+        ui.pendingDestination = destination
+        ui.page = "route"
+        stage = Stage.IDLE
+        retryCount = 0
+        speakOnly("${destination}까지 ${spokenModeLabel(mode)} 가는 길을 안내합니다. 화면을 확인해 주세요.")
+    }
+
+    fun changeMode(mode: TravelMode) {
+        ui.mode = mode
+        speakOnly("${ui.destination}까지 ${spokenModeLabel(mode)} 가는 길로 다시 안내합니다.")
+    }
+
+    fun goHome() {
+        ui.page = "home"
+        stage = Stage.IDLE
+        voice.stopListening()
+    }
+
+    private fun handleHospitalRoute(mode: TravelMode?) {
+        val hospital = store.favoriteHospital()
+        if (hospital == null) {
+            stage = Stage.DESTINATION
+            speakAndListen("아직 자주 가는 병원이 등록되어 있지 않아요. 병원 이름을 말씀하시면 등록할 수 있어요. 예를 들어 순천향대 병원 자주 가는 병원으로 등록해줘, 라고 말씀해 주세요. 삐 소리 이후에 말씀하세요.")
+            return
+        }
+        if (mode == null) askTravelMode(hospital) else showRoute(hospital, mode)
+    }
+
+    // ----------------------------------------------------------- 자주 가는 병원
+
+    fun startHospitalRegistration() {
+        requestAudioThen { askHospitalName() }
+    }
+
+    private fun askHospitalName() {
+        stage = Stage.HOSPITAL_NAME
+        retryCount = 0
+        speakAndListen("등록할 병원 이름을 말씀해 주세요. 삐 소리 이후에 말씀하세요.")
+    }
+
+    private fun saveHospitalName(raw: String) {
+        val name = raw.trim().trim('.', ',', '?', '!').trim()
+        if (name.length < 2) {
+            retryOrGiveUp(
+                prompt = "병원 이름을 다시 말씀해 주세요. 예를 들어 순천향대 병원, 이라고 말씀하세요. 삐 소리 이후에 말씀하세요.",
+                giveUp = "병원 등록을 멈췄어요. 다시 하시려면 병원 등록이라고 말씀해 주세요."
+            )
+            return
+        }
+        store.saveFavoriteHospital(name)
+        refreshSavedData()
+        stage = Stage.IDLE
+        speakOnly("${name}${objectParticle(name)} 자주 가는 병원으로 등록했습니다. 병원에 가는 길이라고 말씀하시면 바로 안내해 드립니다.")
+    }
+
+    // -------------------------------------------------------------- 복용약 등록
+
+    fun startMedicationRegistration() {
+        requestAudioThen { askMedicationName() }
+    }
+
+    private fun askMedicationName() {
+        medDraft = MedicationDraft()
+        stage = Stage.MED_NAME
+        retryCount = 0
+        speakAndListen("등록할 약 이름을 말씀해 주세요. 삐 소리 이후에 말씀하세요.")
+    }
+
+    private fun askMedicationDate() {
+        stage = Stage.MED_DATE
+        retryCount = 0
+        speakAndListen("처방받은 날짜를 말씀해 주세요. 오늘이면 오늘이라고, 아니면 12월 1일처럼 말씀하세요. 삐 소리 이후에 말씀하세요.")
+    }
+
+    private fun askMedicationDays() {
+        stage = Stage.MED_DAYS
+        retryCount = 0
+        speakAndListen("며칠치 약인가요? 30일치처럼 말씀해 주세요. 삐 소리 이후에 말씀하세요.")
+    }
+
+    private fun continueMedicationRegistration() {
+        if (medDraft.name.isNullOrBlank()) {
+            askMedicationName()
+            return
+        }
+        if (medDraft.prescribedDate == null) {
+            askMedicationDate()
+            return
+        }
+        val days = medDraft.daysSupply
+        if (days == null || days <= 0) {
+            askMedicationDays()
+            return
+        }
+        finishMedicationRegistration()
+    }
+
+    private fun finishMedicationRegistration() {
+        val name = medDraft.name?.trim().orEmpty()
+        val date = medDraft.prescribedDate
+        val days = medDraft.daysSupply
+        if (name.isEmpty() || date == null || days == null || days <= 0) {
+            askMedicationName()
+            return
+        }
+        val medication = Medication(name, date, days)
+        store.saveMedication(medication)
+        refreshSavedData()
+        stage = Stage.IDLE
+        medDraft = MedicationDraft()
+
+        val left = medication.daysLeft()
+        val leftText = if (left > 0) "${left}일 뒤에 떨어집니다" else "오늘 다 떨어집니다"
+        speakOnly("$name${objectParticle(name)} 등록했습니다. ${spokenDate(date)} 처방, ${days}일치라서 ${leftText}.")
+    }
+
+    // ---------------------------------------------------------------- 메뉴/화면
+
+    fun openPage(page: String, label: String) {
+        stage = Stage.IDLE
+        ui.page = page
+        when (page) {
+            "navigation" -> {
+                stage = Stage.DESTINATION
+                speakAndListen("길찾기를 열었습니다. 어디로 가실까요? 삐 소리 이후에 말씀하세요.")
+            }
+            "schedule" -> speakOnly("일정과 병원 화면을 열었습니다. 화면을 확인해 주세요.")
+            "fund" -> speakOnly("가족 공금 화면을 열었습니다. 화면을 확인해 주세요.")
+            "health" -> {
+                val vitalText = ui.vitals.firstOrNull()?.let { vital ->
+                    "${vital.device} 최근 측정은 혈압 ${vital.bloodPressureText()}, 맥박 ${vital.pulse}회로 " +
+                        if (vital.isAbnormal) "이상입니다. " else "정상입니다. "
+                } ?: ""
+                val reminderText = if (ui.reminders.isEmpty()) {
+                    ""
+                } else {
+                    "복용약 중 ${ui.reminders.size}건이 곧 떨어집니다. "
+                }
+                speakOnly("건강관리 화면을 열었습니다. ${vitalText}${reminderText}화면을 확인해 주세요.")
+            }
+            "benefits" -> {
+                val welfareText = if (ui.notReceivedCount > 0) {
+                    "받으실 수 있는 혜택 ${ui.benefits.size}건 중 ${ui.notReceivedCount}건을 아직 받지 않으셨어요."
+                } else {
+                    "받으실 수 있는 혜택은 모두 챙기셨어요."
+                }
+                speakOnly("복지 혜택 화면을 열었습니다. $welfareText")
+            }
+            "emergency" -> speakOnly("긴급 도움 화면을 열었습니다. 119 버튼이나 보호자 전화 버튼을 눌러 주세요.")
+            "signup" -> speakOnly("회원가입 화면을 열었습니다. 화면을 확인해 주세요.")
+            else -> speakOnly("$label 화면을 열었습니다.")
+        }
+    }
+
+    fun announce(message: String) {
+        ui.notice = message
+        speakOnly(message)
+    }
+
+    // ---------------------------------------------------------------- 저장/설정
+
+    fun changeBirthYear(delta: Int) {
+        val next = (ui.birthYear + delta).coerceIn(1920, 2010)
+        store.saveBirthYear(next)
+        refreshSavedData()
+    }
+
+    fun updateGuardianName(value: String) {
+        ui.guardianName = value
+    }
+
+    fun updateGuardianPhone(value: String) {
+        ui.guardianPhone = value
+    }
+
+    fun saveGuardian() {
+        if (ui.guardianPhone.isBlank()) {
+            announce("자녀 연락처를 입력해 주세요.")
+            return
+        }
+        family.saveGuardian(ui.guardianName.ifBlank { "자녀" }, ui.guardianPhone)
+        refreshSavedData()
+        announce("자녀 연락처를 저장했습니다.")
+    }
+
+    fun benefitStatusOf(benefitId: String): BenefitStatus = welfare.statusOf(benefitId)
+
+    fun toggleBenefitStatus(benefit: WelfareBenefit) {
+        val next = if (welfare.statusOf(benefit.id) == BenefitStatus.RECEIVED) {
+            BenefitStatus.NOT_RECEIVED
+        } else {
+            BenefitStatus.RECEIVED
+        }
+        welfare.setStatus(benefit.id, next)
+        refreshSavedData()
+        if (next == BenefitStatus.RECEIVED) {
+            speakOnly("${benefit.title}${objectParticle(benefit.title)} 수령 완료로 표시했습니다.")
+        } else {
+            speakOnly("${benefit.title}${objectParticle(benefit.title)} 미수령으로 되돌렸습니다.")
+        }
+    }
+
+    fun requestFamilyNotification(benefit: WelfareBenefit) {
+        if (!family.hasGuardian()) {
+            ui.dialogGuardianName = ui.guardianName
+            ui.dialogGuardianPhone = ui.guardianPhone
+            ui.guardianDialogBenefit = benefit
+            return
+        }
+        val result = family.requestApplication(benefit)
+        refreshSavedData()
+        announce(result.message)
+    }
+
+    fun saveGuardianAndNotify() {
+        val name = ui.dialogGuardianName.ifBlank { "자녀" }
+        val phone = ui.dialogGuardianPhone.trim()
+        if (phone.isEmpty()) {
+            announce("자녀 전화번호를 입력해 주세요.")
+            return
+        }
+        family.saveGuardian(name, phone)
+        ui.guardianName = name
+        ui.guardianPhone = phone
+        val benefit = ui.guardianDialogBenefit
+        ui.guardianDialogBenefit = null
+        refreshSavedData()
+        if (benefit != null) requestFamilyNotification(benefit) else announce("자녀 연락처를 저장했습니다.")
+    }
+
+    fun dismissGuardianDialog() {
+        ui.guardianDialogBenefit = null
+    }
+
+    // ------------------------------------------- 워치·스마트링 혈압·맥박
+
+    /** 가족(보호자)에게 이상 수치를 알릴지 켜고 끕니다. */
+    fun toggleFamilyVitalsLink(enabled: Boolean) {
+        if (!enabled) {
+            store.setFamilyLinked(false)
+            ui.familyVitalsLinked = false
+            announce("가족 알림을 껐습니다. 이상 수치가 생겨도 가족에게 알리지 않습니다.")
+            return
+        }
+        if (!family.hasGuardian()) {
+            store.setFamilyLinked(false)
+            ui.familyVitalsLinked = false
+            announce("가족 연락처를 먼저 등록해 주세요. 건강관리 화면의 가족 연락처 등록에서 할 수 있어요.")
+            return
+        }
+        store.setFamilyLinked(true)
+        ui.familyVitalsLinked = true
+        val name = family.guardianName() ?: "가족"
+        announce("이제 혈압·맥박이 기준을 벗어나면 ${name}님에게 문자로 알립니다.")
+    }
+
+    /**
+     * 테스트 버튼: 정상 또는 이상 수치를 한 건 기록합니다.
+     * 이상 수치이고 가족 연동이 켜져 있으면 가족 알림을 보냅니다.
+     */
+    fun testVital(abnormal: Boolean) {
+        val record = if (abnormal) {
+            VitalRecord(
+                id = "test-${System.currentTimeMillis()}",
+                timeLabel = vitalTimeText(),
+                device = "워치",
+                systolic = 152,
+                diastolic = 96,
+                pulse = 104
+            )
+        } else {
+            VitalRecord(
+                id = "test-${System.currentTimeMillis()}",
+                timeLabel = vitalTimeText(),
+                device = "스마트링",
+                systolic = 122,
+                diastolic = 78,
+                pulse = 74
+            )
+        }
+        store.saveVital(record)
+        refreshSavedData()
+
+        if (!record.isAbnormal) {
+            announce("정상 측정을 기록했어요. 혈압 ${record.bloodPressureText()}, 맥박 ${record.pulse}회입니다.")
+            return
+        }
+
+        val reason = VitalRules.abnormalReason(record.systolic, record.diastolic, record.pulse)
+        if (!store.isFamilyLinked() || !family.hasGuardian()) {
+            announce("이상 수치예요. $reason. 가족 연동이 꺼져 있어 알림을 보내지 않았어요.")
+            return
+        }
+        val result = family.notifyAbnormalVitals(record, familyLinked = true)
+        refreshSavedData()
+        announce("이상 수치예요. $reason. ${result.message}")
+    }
+
+    /** 기록된 이상 수치를 가족에게 다시 알립니다. */
+    fun notifyFamilyOfVital(record: VitalRecord) {
+        if (!store.isFamilyLinked() || !family.hasGuardian()) {
+            announce("가족 연동이 꺼져 있거나 연락처가 없어 알리지 못했어요. 가족 연동을 먼저 켜 주세요.")
+            return
+        }
+        val result = family.notifyAbnormalVitals(record, familyLinked = true)
+        refreshSavedData()
+        announce(result.message)
+    }
+
+    // ---------------------------------------------------------------- 외부 앱
+
+    fun openMap(destination: String) {
+        val uri = Uri.parse("geo:0,0?q=" + Uri.encode(destination))
+        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val opened = runCatching { startActivity(intent) }.isSuccess
+        if (!opened) announce("지도 앱을 찾지 못했어요.")
+    }
+
+    fun dial(number: String) {
+        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:$number"))
+        val opened = runCatching { startActivity(intent) }.isSuccess
+        if (!opened) announce("전화 앱을 열지 못했어요.")
+    }
+
+    // -------------------------------------------------------------- 권한/서비스
+
+    fun toggleWake(enabled: Boolean) {
+        if (!enabled) {
+            VoiceWakeService.stop(this)
+            ui.wakeEnabled = false
+            ui.notice = "상시 음성 호출을 껐습니다."
+            return
+        }
+        requestAudioThen {
+            val started = VoiceWakeService.start(this)
+            ui.wakeEnabled = started
+            ui.notice = if (started) {
+                "\"길안내\"라고 부르면 앱이 열립니다. 앱을 닫아도 계속 듣습니다."
+            } else {
+                "상시 음성 호출을 켜지 못했어요. 잠시 후 다시 시도해 주세요."
+            }
+        }
+    }
+
+    private fun requestAudioThen(action: () -> Unit) {
+        if (hasAudioPermission()) {
+            action()
+            return
+        }
+        pendingVoiceAction = action
+        val permissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        permissionLauncher.launch(permissions.toTypedArray())
+    }
+
+    private fun hasAudioPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+}
+
+// ===================================================================== UI
+
+@Composable
+fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
+    MaterialTheme(
+        colorScheme = lightColorScheme(
+            primary = Green,
+            secondary = Green,
+            background = Color(0xFFF7FAF8),
+            surface = Color.White
+        )
+    ) {
+        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            when (ui.page) {
+                "route" -> RouteScreen(
+                    ui = ui,
+                    onModeChange = activity::changeMode,
+                    onSpeakAgain = { activity.startVoiceSession() },
+                    onOpenMap = { activity.openMap(ui.destination) },
+                    onBack = activity::goHome
+                )
+                "navigation" -> NavigationScreen(
+                    ui = ui,
+                    onPick = { destination, mode -> activity.showRoute(destination, mode) },
+                    onVoice = { activity.startVoiceSession() },
+                    onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "병원", TravelMode.TRANSIT) },
+                    onRegisterHospital = activity::startHospitalRegistration,
+                    onBack = activity::goHome
+                )
+                "schedule" -> ScheduleScreen(
+                    ui = ui,
+                    onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "순천향대 부천병원", TravelMode.TRANSIT) },
+                    onRegisterHospital = activity::startHospitalRegistration,
+                    onAnnounce = activity::announce,
+                    onBack = activity::goHome
+                )
+                "fund" -> FundScreen(onAnnounce = activity::announce, onBack = activity::goHome)
+                "health" -> HealthScreen(
+                    ui = ui,
+                    onRegisterMedication = activity::startMedicationRegistration,
+                    onAnnounce = activity::announce,
+                    onToggleFamilyLink = activity::toggleFamilyVitalsLink,
+                    onTestVital = activity::testVital,
+                    onNotifyFamily = activity::notifyFamilyOfVital,
+                    onOpenGuardian = { ui.page = "signup" },
+                    onBack = activity::goHome
+                )
+                "benefits" -> BenefitsScreen(
+                    ui = ui,
+                    statusOf = activity::benefitStatusOf,
+                    onBirthYearChange = activity::changeBirthYear,
+                    onToggleStatus = activity::toggleBenefitStatus,
+                    onRequestFamily = activity::requestFamilyNotification,
+                    onOpenHeader = { activity.announce("자녀 연락처는 회원가입 화면에서도 등록할 수 있습니다.") },
+                    onBack = activity::goHome
+                )
+                "emergency" -> EmergencyScreen(
+                    ui = ui,
+                    onDial = activity::dial,
+                    onAnnounce = activity::announce,
+                    onBack = activity::goHome
+                )
+                "signup" -> SignupScreen(
+                    ui = ui,
+                    onRoleChange = { ui.signupRole = it },
+                    onBirthYearChange = activity::changeBirthYear,
+                    onGuardianName = activity::updateGuardianName,
+                    onGuardianPhone = activity::updateGuardianPhone,
+                    onSaveGuardian = activity::saveGuardian,
+                    onBack = activity::goHome,
+                    onContinue = { ui.page = "signup_done" }
+                )
+                "signup_done" -> SignupDoneScreen(ui = ui, onBack = { ui.page = "signup" }, onHome = activity::goHome)
+                else -> HomeScreen(
+                    ui = ui,
+                    onVoiceStart = { activity.startVoiceSession() },
+                    onWakeToggle = activity::toggleWake,
+                    onFeature = { key -> activity.openPage(key, key) },
+                    onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "병원", TravelMode.TRANSIT) },
+                    onSignup = { ui.page = "signup" },
+                    onFamilyLinkToggle = activity::toggleFamilyVitalsLink
+                )
+            }
+
+            ui.guardianDialogBenefit?.let { benefit ->
+                GuardianDialog(
+                    ui = ui,
+                    benefit = benefit,
+                    onNameChange = { ui.dialogGuardianName = it },
+                    onPhoneChange = { ui.dialogGuardianPhone = it },
+                    onConfirm = activity::saveGuardianAndNotify,
+                    onDismiss = activity::dismissGuardianDialog
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScreenColumn(
+    title: String,
+    onBack: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 14.dp)
+    ) {
+        TextButton(onClick = onBack) {
+            Icon(Icons.Default.ArrowBack, contentDescription = null)
+            Spacer(Modifier.width(4.dp))
+            Text("처음으로", fontSize = 16.sp)
+        }
+        Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(14.dp))
+        content()
+        Spacer(Modifier.height(28.dp))
+    }
+}
+
+@Composable
+private fun HomeScreen(
+    ui: GilannaeUiState,
+    onVoiceStart: () -> Unit,
+    onWakeToggle: (Boolean) -> Unit,
+    onFeature: (String) -> Unit,
+    onHospitalRoute: () -> Unit,
+    onSignup: () -> Unit,
+    onFamilyLinkToggle: (Boolean) -> Unit
+) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("길안내", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Green)
+        Spacer(Modifier.height(14.dp))
+        Text("안녕하세요!", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("무엇을 도와드릴까요?", fontSize = 20.sp, color = Ink)
+        Spacer(Modifier.height(14.dp))
+
+        // 약이 곧 떨어질 때 큰 글씨 알림
+        if (ui.reminders.isNotEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    Text("약이 곧 떨어져요", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Red)
+                    Spacer(Modifier.height(6.dp))
+                    ui.reminders.forEach { med ->
+                        Text(
+                            "${med.name} · ${med.daysLeftText()}",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Ink
+                        )
+                        Text(
+                            "${spokenDate(med.prescribedDate)} 처방 · ${med.daysSupply}일치",
+                            fontSize = 15.sp,
+                            color = Color.DarkGray
+                        )
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    Text("병원에 들러 처방받으세요.", fontSize = 17.sp, color = Ink)
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            if (ui.favoriteHospital != null) onHospitalRoute() else onFeature("health")
+                        },
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        Text(if (ui.favoriteHospital != null) "병원 가는 길 보기" else "복용약 확인하기", fontSize = 17.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        // 혈압·맥박 이상 수치 경고
+        val latestVital = ui.vitals.firstOrNull()
+        if (latestVital != null && latestVital.isAbnormal) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    Text("혈압·맥박이 평소와 달라요", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Red)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "${latestVital.device} 측정 · ${latestVital.timeLabel}",
+                        fontSize = 16.sp,
+                        color = Color.DarkGray
+                    )
+                    Text(
+                        latestVital.summaryText(),
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Ink
+                    )
+                    Text(
+                        VitalRules.abnormalReason(
+                            latestVital.systolic,
+                            latestVital.diastolic,
+                            latestVital.pulse
+                        ),
+                        fontSize = 16.sp,
+                        color = Red
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (ui.familyVitalsLinked) "가족에게도 알림을 보냈어요." else "가족 알림이 꺼져 있어요. 건강관리에서 켜 주세요.",
+                        fontSize = 15.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = { onFeature("health") },
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        Text("건강관리 열기", fontSize = 17.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(Icons.Default.Mic, contentDescription = null, tint = Green, modifier = Modifier.size(46.dp))
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    when {
+                        ui.listening -> "듣고 있어요..."
+                        ui.speaking -> "안내 중이에요..."
+                        else -> "음성으로 말하기"
+                    },
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (ui.listening) Green else Ink
+                )
+                Text("\"부천역까지 도보로 안내해줘\"", fontSize = 15.sp, color = Color.DarkGray)
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = onVoiceStart,
+                    modifier = Modifier.fillMaxWidth().height(58.dp),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Icon(Icons.Default.RecordVoiceOver, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("음성으로 말하기", fontSize = 20.sp)
+                }
+                if (ui.lastHeard.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("들은 말: ${ui.lastHeard}", fontSize = 15.sp, color = Green)
+                }
+                if (ui.notice.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(ui.notice, fontSize = 14.sp, color = Color.Gray)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        // 상시 음성 호출 스위치
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("상시 음성 호출", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("\"길안내\"라고 부르면 앱이 열립니다", fontSize = 14.sp, color = Color.Gray)
+                }
+                Switch(checked = ui.wakeEnabled, onCheckedChange = onWakeToggle)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        // 워치·스마트링 최근 측정 + 가족 알림 스위치
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
+                val recent = ui.vitals.firstOrNull()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("가족에게 알림", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(
+                            if (recent == null) {
+                                "이상 수치가 생기면 가족에게 문자로 알립니다"
+                            } else {
+                                "${recent.device} ${recent.bloodPressureText()} · 맥박 ${recent.pulseText()} · " +
+                                    VitalRules.verdictText(recent.isAbnormal)
+                            },
+                            fontSize = 14.sp,
+                            color = if (recent != null && recent.isAbnormal) Red else Color.Gray
+                        )
+                    }
+                    Switch(checked = ui.familyVitalsLinked, onCheckedChange = onFamilyLinkToggle)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        // 미수령 혜택 알림
+        if (ui.notReceivedCount > 0) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8E1))
+            ) {
+                Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    Text(
+                        "받을 수 있는 혜택 ${ui.benefits.size}건 중 ${ui.notReceivedCount}건을 아직 받지 않았어요",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { onFeature("benefits") },
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        Icon(Icons.Default.VolunteerActivism, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("혜택 확인하기", fontSize = 17.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        val features = listOf(
+            Triple("길찾기", Icons.Default.Map, "navigation"),
+            Triple("일정·병원", Icons.Default.CalendarMonth, "schedule"),
+            Triple("가족 공금", Icons.Default.AccountBalanceWallet, "fund"),
+            Triple("건강관리", Icons.Default.Favorite, "health"),
+            Triple("복지 혜택", Icons.Default.VolunteerActivism, "benefits"),
+            Triple("긴급 도움", Icons.Default.Call, "emergency")
+        )
+        features.chunked(2).forEach { rowItems ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                rowItems.forEach { (label, icon, key) ->
+                    OutlinedButton(
+                        onClick = { onFeature(key) },
+                        modifier = Modifier.weight(1f).height(82.dp),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(icon, contentDescription = null, modifier = Modifier.size(25.dp))
+                            Spacer(Modifier.height(4.dp))
+                            Text(label, fontSize = 17.sp)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = onSignup, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Text("회원가입 시작하기", fontSize = 20.sp)
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "${ui.birthYear}년생 · 만 ${ui.age}세 기준으로 혜택을 골라 드려요",
+            fontSize = 14.sp,
+            color = Color.Gray
+        )
+    }
+}
+
+@Composable
+private fun NavigationScreen(
+    ui: GilannaeUiState,
+    onPick: (String, TravelMode) -> Unit,
+    onVoice: () -> Unit,
+    onHospitalRoute: () -> Unit,
+    onRegisterHospital: () -> Unit,
+    onBack: () -> Unit
+) {
+    ScreenColumn(title = "길찾기", onBack = onBack) {
+        Text("어디로 가실까요?", fontSize = 20.sp, color = Ink)
+        Spacer(Modifier.height(10.dp))
+        Button(onClick = onVoice, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Icon(Icons.Default.Mic, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("음성으로 목적지 말하기", fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(16.dp))
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("자주 가는 병원", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(ui.favoriteHospital ?: "아직 등록된 병원이 없어요", fontSize = 18.sp, color = Ink)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (ui.favoriteHospital != null) {
+                        Button(onClick = onHospitalRoute, modifier = Modifier.weight(1f)) {
+                            Text("병원 가는 길", fontSize = 16.sp)
+                        }
+                    }
+                    OutlinedButton(onClick = onRegisterHospital, modifier = Modifier.weight(1f)) {
+                        Text("병원 등록", fontSize = 16.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        Text("자주 가는 곳", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(8.dp))
+        quickPlaces.forEach { place ->
+            OutlinedButton(
+                onClick = { onPick(place, TravelMode.TRANSIT) },
+                modifier = Modifier.fillMaxWidth().height(58.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("$place · 대중교통", fontSize = 17.sp)
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun RouteScreen(
+    ui: GilannaeUiState,
+    onModeChange: (TravelMode) -> Unit,
+    onSpeakAgain: () -> Unit,
+    onOpenMap: () -> Unit,
+    onBack: () -> Unit
+) {
+    ScreenColumn(title = "가는 길 안내", onBack = onBack) {
+        Text(ui.destination, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Green)
+        Spacer(Modifier.height(4.dp))
+        Text(routeSummary(ui.mode), fontSize = 18.sp, color = Ink)
+        if (!ui.favoriteHospital.isNullOrBlank() && ui.favoriteHospital == ui.destination) {
+            Spacer(Modifier.height(4.dp))
+            Text("자주 가는 병원으로 등록된 곳이에요", fontSize = 14.sp, color = Green)
+        }
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TravelMode.values().forEach { mode ->
+                val selected = ui.mode == mode
+                if (selected) {
+                    Button(
+                        onClick = { onModeChange(mode) },
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Text(mode.label, fontSize = 15.sp)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onModeChange(mode) },
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Text(mode.label, fontSize = 15.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        routeSteps(ui.destination, ui.mode).forEachIndexed { index, step ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "${index + 1}",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Green,
+                        modifier = Modifier.width(28.dp)
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(step.first, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(step.second, fontSize = 15.sp, color = Color.DarkGray)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Button(onClick = onOpenMap, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Icon(Icons.Default.Map, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("지도 앱에서 열기", fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onSpeakAgain, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Icon(Icons.Default.Mic, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("음성으로 다시 말하기", fontSize = 17.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+        Text(
+            "표시된 경로는 예시입니다. 실제 경로는 지도·경로 API(카카오내비, T map 등) 연동 후 표시됩니다.",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
+    }
+}
+
+@Composable
+private fun ScheduleScreen(
+    ui: GilannaeUiState,
+    onHospitalRoute: () -> Unit,
+    onRegisterHospital: () -> Unit,
+    onAnnounce: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    ScreenColumn(title = "일정·병원", onBack = onBack) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("자주 가는 병원", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(ui.favoriteHospital ?: "아직 등록된 병원이 없어요", fontSize = 18.sp, color = Ink)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (ui.favoriteHospital != null) {
+                        Button(onClick = onHospitalRoute, modifier = Modifier.weight(1f)) {
+                            Text("병원 가는 길", fontSize = 16.sp)
+                        }
+                    }
+                    OutlinedButton(onClick = onRegisterHospital, modifier = Modifier.weight(1f)) {
+                        Text("병원 등록", fontSize = 16.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        Text("다가오는 일정", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(8.dp))
+        scheduleItems.forEach { item ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text(item.title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(item.place, fontSize = 15.sp, color = Color.DarkGray)
+                    Text(item.time, fontSize = 15.sp, color = Green)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { onAnnounce("일정 추가는 다음 단계에서 연결됩니다. 병원 가는 길은 지금 바로 안내해 드려요.") },
+            modifier = Modifier.fillMaxWidth().height(56.dp)
+        ) {
+            Text("일정 추가하기", fontSize = 17.sp)
+        }
+    }
+}
+
+@Composable
+private fun FundScreen(onAnnounce: (String) -> Unit, onBack: () -> Unit) {
+    ScreenColumn(title = "가족 공금", onBack = onBack) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Text("가족 공금 잔액", fontSize = 17.sp, color = Ink)
+                Spacer(Modifier.height(4.dp))
+                Text("320,000원", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text("이번 달 50,000원 입금", fontSize = 14.sp, color = Color.Gray)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text("최근 내역", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(8.dp))
+        fundItems.forEach { (title, detail) ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                    Text(title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(detail, fontSize = 14.sp, color = Color.DarkGray)
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(
+            onClick = { onAnnounce("자녀에게 공금을 요청하는 기능은 다음 단계에서 연결됩니다.") },
+            modifier = Modifier.fillMaxWidth().height(56.dp)
+        ) {
+            Text("자녀에게 요청하기", fontSize = 17.sp)
+        }
+    }
+}
+
+@Composable
+private fun HealthScreen(
+    ui: GilannaeUiState,
+    onRegisterMedication: () -> Unit,
+    onAnnounce: (String) -> Unit,
+    onToggleFamilyLink: (Boolean) -> Unit,
+    onTestVital: (Boolean) -> Unit,
+    onNotifyFamily: (VitalRecord) -> Unit,
+    onOpenGuardian: () -> Unit,
+    onBack: () -> Unit
+) {
+    var morning by remember { mutableStateOf(true) }
+    var lunch by remember { mutableStateOf(true) }
+    var evening by remember { mutableStateOf(false) }
+
+    val latest = ui.vitals.firstOrNull()
+    val watchVital = ui.vitals.firstOrNull { it.device == "워치" }
+    val ringVital = ui.vitals.firstOrNull { it.device == "스마트링" }
+
+    ScreenColumn(title = "건강관리", onBack = onBack) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            StatCard(
+                Modifier.weight(1f),
+                "최근 혈압",
+                latest?.bloodPressureText() ?: "-",
+                Icons.Default.HealthAndSafety
+            )
+            StatCard(
+                Modifier.weight(1f),
+                "최근 맥박",
+                latest?.pulseText() ?: "-",
+                Icons.Default.Favorite
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+
+        // ------------------------------------------------ 이상 수치 경고 카드
+        if (latest != null && latest.isAbnormal) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("이상 수치가 감지됐어요", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Red)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "${latest.device} · ${latest.timeLabel} · ${latest.summaryText()}",
+                        fontSize = 16.sp,
+                        color = Ink
+                    )
+                    Text(
+                        VitalRules.abnormalReason(latest.systolic, latest.diastolic, latest.pulse),
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Red
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (ui.familyVitalsLinked) {
+                            "가족에게 이상 수치 알림을 보냈어요. 필요하면 다시 보낼 수 있어요."
+                        } else {
+                            "가족 알림이 꺼져 있어 아무에게도 알리지 않았어요."
+                        },
+                        fontSize = 15.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = { onNotifyFamily(latest) },
+                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                    ) {
+                        Text("가족에게 알리기", fontSize = 17.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+        }
+
+        // ------------------------------------------- 워치·스마트링 최근 측정
+        Text("워치·스마트링 최근 측정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(6.dp))
+        val deviceVitals = listOfNotNull(watchVital, ringVital)
+        if (deviceVitals.isEmpty()) {
+            Text("아직 측정 기록이 없어요.", fontSize = 16.sp, color = Color.Gray)
+        } else {
+            deviceVitals.forEach { record -> VitalCard(record) }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "기준: 수축기 140 이상 또는 90 이하, 이완기 90 이상, 맥박 100 이상 또는 50 이하",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
+        Spacer(Modifier.height(16.dp))
+
+        // ------------------------------------------------------- 가족 연동
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("가족에게 알림", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(
+                            if (ui.familyVitalsLinked) "이상 수치가 생기면 가족에게 문자로 알림" else "이상 수치가 생겨도 가족에게 알리지 않음",
+                            fontSize = 14.sp,
+                            color = Color.DarkGray
+                        )
+                    }
+                    Switch(checked = ui.familyVitalsLinked, onCheckedChange = onToggleFamilyLink)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenGuardian,
+                    modifier = Modifier.fillMaxWidth().height(50.dp)
+                ) {
+                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("가족 연락처 등록 · 변경", fontSize = 16.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        // ------------------------------------------------------- 수치 테스트
+        Text("측정 수치 테스트", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = { onTestVital(false) },
+                modifier = Modifier.weight(1f).height(54.dp)
+            ) {
+                Text("정상 수치", fontSize = 16.sp)
+            }
+            OutlinedButton(
+                onClick = { onTestVital(true) },
+                modifier = Modifier.weight(1f).height(54.dp)
+            ) {
+                Text("이상 수치", fontSize = 16.sp, color = Red)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        Text("복용 중인 약", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(6.dp))
+        if (ui.medications.isEmpty()) {
+            Text("등록된 복용약이 없어요.", fontSize = 16.sp, color = Color.Gray)
+        } else {
+            ui.medications.forEach { med ->
+                val urgent = med.daysLeft() <= GilannaeStore.REMIND_BEFORE_DAYS
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (urgent) AlertBg else Color.White
+                    )
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Text(med.name, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(
+                            "${spokenDate(med.prescribedDate)} 처방 · ${med.daysSupply}일치",
+                            fontSize = 14.sp,
+                            color = Color.DarkGray
+                        )
+                        Text(
+                            med.daysLeftText(),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (urgent) Red else Green
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = onRegisterMedication, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Icon(Icons.Default.Medication, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("복용약 등록하기", fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(16.dp))
+
+        Text("오늘 약 복용", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        listOf(
+            Triple("아침", morning, { value: Boolean -> morning = value }),
+            Triple("점심", lunch, { value: Boolean -> lunch = value }),
+            Triple("저녁", evening, { value: Boolean -> evening = value })
+        ).forEach { (label, checked, onChange) ->
+            Row(
+                Modifier.fillMaxWidth().clickable { onChange(!checked) }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(checked = checked, onCheckedChange = { onChange(it) })
+                Text("$label 약 먹었어요", fontSize = 17.sp, color = Ink)
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = { onAnnounce("걸음 수와 혈압은 건강기기 연동 후 자동으로 채워집니다.") },
+            modifier = Modifier.fillMaxWidth().height(54.dp)
+        ) {
+            Text("건강기기 연결 안내", fontSize = 16.sp)
+        }
+    }
+}
+
+@Composable
+private fun VitalCard(record: VitalRecord) {
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (record.isAbnormal) AlertBg else Color.White
+        )
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(record.device, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(record.timeLabel, fontSize = 14.sp, color = Color.Gray)
+                }
+                Text(
+                    VitalRules.verdictText(record.isAbnormal),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (record.isAbnormal) Red else Green
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(record.summaryText(), fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+            if (record.isAbnormal) {
+                Text(
+                    VitalRules.abnormalReason(record.systolic, record.diastolic, record.pulse),
+                    fontSize = 15.sp,
+                    color = Red
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCard(modifier: Modifier, label: String, value: String, icon: ImageVector) {
+    Card(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Pale)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+            Icon(icon, contentDescription = null, tint = Green, modifier = Modifier.size(24.dp))
+            Spacer(Modifier.height(6.dp))
+            Text(label, fontSize = 14.sp, color = Color.DarkGray)
+            Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
+        }
+    }
+}
+
+@Composable
+private fun BenefitsScreen(
+    ui: GilannaeUiState,
+    statusOf: (String) -> BenefitStatus,
+    onBirthYearChange: (Int) -> Unit,
+    onToggleStatus: (WelfareBenefit) -> Unit,
+    onRequestFamily: (WelfareBenefit) -> Unit,
+    onOpenHeader: () -> Unit,
+    onBack: () -> Unit
+) {
+    ScreenColumn(title = "복지 혜택", onBack = onBack) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("${ui.birthYear}년생 · 만 ${ui.age}세", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    "받을 수 있는 혜택 ${ui.benefits.size}건 · 수령 완료 ${ui.receivedCount}건",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Text(
+                    "정책 기준일 ${WelfareRepository.POLICY_BASIS_DATE} · 업데이트 ${WelfareRepository.POLICY_UPDATED_AT}",
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("출생연도", fontSize = 15.sp, color = Ink)
+                    OutlinedButton(
+                        onClick = { onBirthYearChange(-1) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)
+                    ) { Text("−", fontSize = 18.sp) }
+                    Text("${ui.birthYear}", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    OutlinedButton(
+                        onClick = { onBirthYearChange(1) },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 2.dp)
+                    ) { Text("+", fontSize = 18.sp) }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().clickable { onOpenHeader() }.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.Person, contentDescription = null, tint = Green)
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        if (ui.guardianSaved) "자녀 ${ui.guardianName.ifBlank { "보호자" }} · ${ui.guardianPhone}" else "자녀 연락처가 아직 없어요",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Ink
+                    )
+                    Text("회원가입 화면에서 등록할 수 있어요", fontSize = 13.sp, color = Color.Gray)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+
+        ui.benefits.forEach { benefit ->
+            val status = statusOf(benefit.id)
+            BenefitCard(
+                benefit = benefit,
+                status = status,
+                lastRequest = ui.familyRequests.firstOrNull { it.benefitId == benefit.id },
+                onToggleStatus = { onToggleStatus(benefit) },
+                onRequestFamily = { onRequestFamily(benefit) }
+            )
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "혜택 내용과 신청 방법은 정책 변경에 따라 달라질 수 있습니다. 신청 전에 주민센터나 복지로에서 확인해 주세요.",
+            fontSize = 12.sp,
+            color = Color.Gray
+        )
+    }
+}
+
+@Composable
+private fun BenefitCard(
+    benefit: WelfareBenefit,
+    status: BenefitStatus,
+    lastRequest: FamilyRequest?,
+    onToggleStatus: () -> Unit,
+    onRequestFamily: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (status == BenefitStatus.RECEIVED) Color.White else Color(0xFFFFFBF2)
+        )
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(benefit.title, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink, modifier = Modifier.weight(1f))
+                Text(
+                    status.label,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (status == BenefitStatus.RECEIVED) Green else Red
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(benefit.summary, fontSize = 15.sp, color = Color.DarkGray)
+            Spacer(Modifier.height(6.dp))
+            Text("${benefit.agency} · 만 ${benefit.minAge}세 이상", fontSize = 13.sp, color = Color.Gray)
+            Text("정책 기준일 ${benefit.basisDate}", fontSize = 12.sp, color = Color.Gray)
+            Spacer(Modifier.height(10.dp))
+
+            if (status == BenefitStatus.NOT_RECEIVED) {
+                Button(onClick = onRequestFamily, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("자녀에게 대신 신청 알림 보내기", fontSize = 16.sp)
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+            OutlinedButton(onClick = onToggleStatus, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                Text(
+                    if (status == BenefitStatus.RECEIVED) "미수령으로 되돌리기" else "수령 완료로 표시",
+                    fontSize = 15.sp
+                )
+            }
+            if (lastRequest != null) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "보호자에게 알림 보냄 · ${lastRequest.requestedAt} (${lastRequest.channel})",
+                    fontSize = 12.sp,
+                    color = Green
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmergencyScreen(
+    ui: GilannaeUiState,
+    onDial: (String) -> Unit,
+    onAnnounce: (String) -> Unit,
+    onBack: () -> Unit
+) {
+    ScreenColumn(title = "긴급 도움", onBack = onBack) {
+        Text("급하면 큰 빨간 버튼을 누르세요.", fontSize = 17.sp, color = Ink)
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = { onDial("119") },
+            modifier = Modifier.fillMaxWidth().height(96.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Red)
+        ) {
+            Icon(Icons.Default.Call, contentDescription = null, modifier = Modifier.size(34.dp))
+            Spacer(Modifier.width(10.dp))
+            Text("119 구급차 부르기", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(12.dp))
+        Button(
+            onClick = {
+                val phone = ui.guardianPhone
+                if (phone.isNotBlank()) onDial(phone)
+                else onAnnounce("등록된 자녀 연락처가 없어요. 회원가입 화면에서 자녀 연락처를 등록해 주세요.")
+            },
+            modifier = Modifier.fillMaxWidth().height(88.dp),
+            shape = RoundedCornerShape(20.dp)
+        ) {
+            Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(30.dp))
+            Spacer(Modifier.width(10.dp))
+            Text(
+                if (ui.guardianSaved) "자녀에게 전화" else "자녀 연락처 등록하기",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("긴급할 때 이렇게 하세요", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text("1. 119에 전화해 주소와 상태를 말하세요.", fontSize = 15.sp, color = Ink)
+                Text("2. 문을 열어 두고 도움을 기다리세요.", fontSize = 15.sp, color = Ink)
+                Text("3. 자녀에게도 바로 알려 주세요.", fontSize = 15.sp, color = Ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SignupScreen(
+    ui: GilannaeUiState,
+    onRoleChange: (String) -> Unit,
+    onBirthYearChange: (Int) -> Unit,
+    onGuardianName: (String) -> Unit,
+    onGuardianPhone: (String) -> Unit,
+    onSaveGuardian: () -> Unit,
+    onBack: () -> Unit,
+    onContinue: () -> Unit
+) {
+    ScreenColumn(title = "회원가입", onBack = onBack) {
+        Text("누가 가입하시나요?", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(8.dp))
+        Row(
+            Modifier.fillMaxWidth().clickable { onRoleChange("parent") }.padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(selected = ui.signupRole == "parent", onClick = { onRoleChange("parent") })
+            Text("부모님 본인이 가입합니다", fontSize = 18.sp, color = Ink)
+        }
+        Row(
+            Modifier.fillMaxWidth().clickable { onRoleChange("child") }.padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            RadioButton(selected = ui.signupRole == "child", onClick = { onRoleChange("child") })
+            Text("자녀가 부모님 가입을 도와드립니다", fontSize = 18.sp, color = Ink)
+        }
+
+        Spacer(Modifier.height(18.dp))
+        Text("출생연도", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("나이에 맞는 복지 혜택을 골라 드려요", fontSize = 14.sp, color = Color.Gray)
+        Spacer(Modifier.height(8.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = { onBirthYearChange(-1) },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp)
+            ) { Text("−", fontSize = 20.sp) }
+            Text("${ui.birthYear}년생 · 만 ${ui.age}세", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Green)
+            OutlinedButton(
+                onClick = { onBirthYearChange(1) },
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp)
+            ) { Text("+", fontSize = 20.sp) }
+        }
+
+        Spacer(Modifier.height(18.dp))
+        Text("자녀(보호자) 연락처", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("미수령 혜택을 자녀에게 대신 신청해 달라고 알릴 때 써요", fontSize = 14.sp, color = Color.Gray)
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ui.guardianName,
+            onValueChange = onGuardianName,
+            label = { Text("자녀 이름") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ui.guardianPhone,
+            onValueChange = onGuardianPhone,
+            label = { Text("자녀 전화번호 (예: 010-1234-5678)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onSaveGuardian, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("자녀 연락처 저장", fontSize = 16.sp)
+        }
+
+        Spacer(Modifier.height(18.dp))
+        Card(colors = CardDefaults.cardColors(containerColor = Pale)) {
+            Column(Modifier.padding(16.dp)) {
+                Text("개인정보 보호", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Green)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "부모님 계정은 부모님 본인 소유입니다. 가족 일정과 건강정보는 부모님 동의 후 공유합니다.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+            }
+        }
+
+        Spacer(Modifier.height(18.dp))
+        Button(onClick = onContinue, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Text("다음 단계", fontSize = 20.sp)
+        }
+    }
+}
+
+@Composable
+private fun SignupDoneScreen(ui: GilannaeUiState, onBack: () -> Unit, onHome: () -> Unit) {
+    ScreenColumn(title = "회원가입", onBack = onHome) {
+        Spacer(Modifier.height(10.dp))
+        Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Green, modifier = Modifier.size(56.dp))
+        Spacer(Modifier.height(10.dp))
+        Text("가입 정보를 확인해 주세요", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(8.dp))
+        Text("역할: ${if (ui.signupRole == "parent") "부모님 본인" else "자녀 대리 가입"}", fontSize = 17.sp, color = Ink)
+        Text("출생연도: ${ui.birthYear}년생 (만 ${ui.age}세)", fontSize = 17.sp, color = Ink)
+        Text(
+            "자녀 연락처: ${if (ui.guardianSaved) "${ui.guardianName} ${ui.guardianPhone}" else "미등록"}",
+            fontSize = 17.sp,
+            color = Ink
+        )
+        Spacer(Modifier.height(14.dp))
+        Text(
+            "휴대폰 인증과 계정 생성은 다음 개발 단계에서 연결됩니다. 지금은 혜택·병원·복용약 정보가 이 기기에 저장됩니다.",
+            fontSize = 15.sp,
+            color = Color.DarkGray
+        )
+        Spacer(Modifier.height(18.dp))
+        Button(onClick = onHome, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Text("홈으로", fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onBack, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Text("이전 화면", fontSize = 16.sp)
+        }
+    }
+}
+
+@Composable
+private fun GuardianDialog(
+    ui: GilannaeUiState,
+    benefit: WelfareBenefit,
+    onNameChange: (String) -> Unit,
+    onPhoneChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("자녀 연락처 등록", fontSize = 20.sp) },
+        text = {
+            Column {
+                Text(
+                    "'${benefit.title}' 혜택을 자녀에게 대신 신청해 달라고 알리려면 연락처가 필요해요.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = ui.dialogGuardianName,
+                    onValueChange = onNameChange,
+                    label = { Text("자녀 이름") },
+                    singleLine = true
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = ui.dialogGuardianPhone,
+                    onValueChange = onPhoneChange,
+                    label = { Text("전화번호") },
+                    singleLine = true
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text("저장하고 알림 보내기", fontSize = 15.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("취소", fontSize = 15.sp) }
+        }
+    )
+}
+
+// ================================================================ 화면 데이터
+
+private val quickPlaces = listOf("부천역", "부천시청", "순천향대 부천병원", "역곡역", "부천 중앙공원")
+
+private data class ScheduleItem(val title: String, val place: String, val time: String)
+
+private val scheduleItems = listOf(
+    ScheduleItem("내과 진료", "순천향대 부천병원", "12월 8일 (화) 오전 10:30"),
+    ScheduleItem("건강검진", "부천시 보건소", "12월 12일 (토) 오후 2:00")
+)
+
+private val fundItems = listOf(
+    "12월 3일 · 자녀 지주성 님 입금" to "+50,000원",
+    "12월 5일 · 병원비" to "-12,000원",
+    "11월 28일 · 약국" to "-8,500원"
+)
+
+private fun routeSummary(mode: TravelMode): String = when (mode) {
+    TravelMode.WALK -> "걸어서 약 12분 · 900m"
+    TravelMode.BUS -> "버스 약 18분 · 1,250원"
+    TravelMode.SUBWAY -> "지하철 약 15분 · 1,400원"
+    TravelMode.TRANSIT -> "대중교통 약 22분 · 1,250원"
+}
+
+private fun routeSteps(destination: String, mode: TravelMode): List<Pair<String, String>> = when (mode) {
+    TravelMode.WALK -> listOf(
+        "출발" to "집 앞 큰길로 나와 ${destination} 방향으로 걷습니다",
+        "직진" to "약 350m 직진한 뒤 횡단보도를 건넙니다",
+        "골목길" to "오른쪽 골목으로 120m",
+        "도착" to "${destination} 정문"
+    )
+    TravelMode.BUS -> listOf(
+        "정류장" to "부천시청 정류장까지 도보 3분",
+        "승차" to "88번 버스 탑승",
+        "이동" to "5개 정류장 이동 (약 12분)",
+        "하차" to "${destination} 정류장 하차 후 도보 3분"
+    )
+    TravelMode.SUBWAY -> listOf(
+        "역" to "7호선 부천시청역까지 도보 4분",
+        "승차" to "7호선 탑승 (석남 방면)",
+        "이동" to "3개 역 이동 (약 6분)",
+        "하차" to "${destination}역 하차, 2번 출구로 도보 2분"
+    )
+    TravelMode.TRANSIT -> listOf(
+        "출발" to "가까운 정류장까지 도보 4분",
+        "이동" to "88번 버스 또는 7호선 이용 (약 12분)",
+        "환승" to "${destination} 방향으로 환승",
+        "도착" to "${destination}까지 도보 3분"
+    )
+}
