@@ -504,10 +504,10 @@ class MainActivity : ComponentActivity() {
         val destination = ui.pendingDestination ?: ui.destination
         val onRouteScreen = ui.page == "route" && destination.isNotBlank()
         if (!onRouteScreen) {
-            speakOnly("이제부터는 ${app.label}로 안내해 드립니다.")
+            speakOnly("이제부터는 ${mapAppWithParticle(app)} 안내해 드립니다.")
             return
         }
-        voice.speakThen("다음부터는 ${app.label}로 안내해 드립니다.") {
+        voice.speakThen("다음부터는 ${mapAppWithParticle(app)} 안내해 드립니다.") {
             openMap(destination, ui.pendingMode, app)
         }
     }
@@ -524,6 +524,9 @@ class MainActivity : ComponentActivity() {
             speakAndListen(PREFERRED_MAP_QUESTION)
         }
     }
+
+    /** "네이버지도로" / "티맵으로" 처럼 받침에 맞는 조사를 붙입니다. */
+    private fun mapAppWithParticle(app: PreferredMapApp): String = app.label + if (hasFinalConsonant(app.label)) "으로" else "로"
 
     fun openMapAppPicker() {
         ui.mapAppDialogOpen = true
@@ -850,7 +853,7 @@ class MainActivity : ComponentActivity() {
 
         // 고른 앱을 찾지 못한 경우: 설치 안내 후 기본 지도로 안전하게 넘어갑니다.
         if (target != PreferredMapApp.GOOGLE) {
-            val message = "${target.label}가 설치되어 있지 않아 기본 지도로 엽니다."
+            val message = "${target.label}${subjectParticle(target.label)} 설치되어 있지 않아 기본 지도로 엽니다."
             ui.notice = message
             Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             for (raw in mapAppUris(PreferredMapApp.GOOGLE, destination, mode)) {
