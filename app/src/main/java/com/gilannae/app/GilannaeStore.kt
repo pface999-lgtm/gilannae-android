@@ -20,6 +20,11 @@ import java.time.temporal.ChronoUnit
  * - purpose: 무엇 때문에 먹는 약인지 (예: "고지혈증·콜레스테롤 관리")
  * - dailyDoses: 하루 복용 횟수 (1/2/3)
  * - alarmEnabled: 복용 시간 알림을 울릴지
+ *
+ * v0.8.0 부터는 언제 먹는 약인지도 함께 저장합니다.
+ * - mealTiming: "식전" / "식후" / "식사 무관"
+ * - timeSlots: "아침" / "점심" / "저녁" / "자기전" (예: 아침·저녁)
+ *   예전에 저장한 약은 비어 있어서, 하루 횟수에 맞춰 자동으로 채웁니다. ([slots])
  */
 data class Medication(
     val name: String,
@@ -27,7 +32,9 @@ data class Medication(
     val daysSupply: Int,
     val purpose: String = "",
     val dailyDoses: Int = 1,
-    val alarmEnabled: Boolean = true
+    val alarmEnabled: Boolean = true,
+    val mealTiming: String = MEAL_AFTER,
+    val timeSlots: List<String> = emptyList()
 ) {
     fun endDate(): LocalDate = prescribedDate.plusDays(daysSupply.toLong())
 
@@ -52,12 +59,45 @@ data class Medication(
     /** 효능이 비어 있으면 "복용 중인 약" 으로 대신합니다. */
     fun purposeText(): String = purpose.trim().ifBlank { "복용 중인 약" }
 
-    /** 저장된 약 카드의 큰 글씨: "하루 1번 · 고지혈증·콜레스테롤 관리 때문에 먹는 약" */
-    fun doseSummaryText(): String = "하루 ${doses()}번 · ${purposeText()} 때문에 먹는 약"
+    /** 언제 먹는 약인지. 비어 있으면 "식후" 로 봅니다. */
+    fun mealText(): String = mealTiming.trim().ifBlank { MEAL_AFTER }
+
+    /**
+     * 실제로 알림을 울릴 시간대 (아침→점심→저녁→자기전 차례).
+     * 시간대를 저장하지 않은 예전 약은 하루 횟수에 맞춰 채웁니다.
+     */
+    fun slots(): List<String> {
+        val saved = timeSlots.filter { it in SLOT_ORDER }
+        if (saved.isEmpty()) return defaultTimeSlotsFor(doses())
+        val ordered = SLOT_ORDER.filter { it in saved }
+        return if (ordered.size == doses()) ordered else ordered.take(doses()).ifEmpty { defaultTimeSlotsFor(doses()) }
+    }
+
+    fun slotsText(): String = slots().joinToString("·")
+
+    /**
+     * 저장된 약 카드의 큰 글씨:
+     * "하루 1번 · 저녁 · 식후 · 고지혈증·콜레스테롤 관리 때문에 먹는 약"
+     */
+    fun doseSummaryText(): String =
+        "하루 ${doses()}번 · ${slotsText()} · ${mealText()} · ${purposeText()} 때문에 먹는 약"
 
     /** "아침 08:30, 저녁 19:30" / 알림을 꺼 두었으면 안내 문구 */
     fun alarmTimesText(): String =
-        if (alarmEnabled) MedicationAlarmScheduler.timesText(doses()) else "알림 꺼짐"
+        if (alarmEnabled) MedicationAlarmScheduler.timesText(this) else "알림 꺼짐"
+
+    companion object {
+        const val MEAL_BEFORE = "식전"
+        const val MEAL_AFTER = "식후"
+        const val MEAL_ANY = "식사 무관"
+        val MEAL_TIMINGS = listOf(MEAL_BEFORE, MEAL_AFTER, MEAL_ANY)
+
+        const val SLOT_MORNING = "아침"
+        const val SLOT_LUNCH = "점심"
+        const val SLOT_EVENING = "저녁"
+        const val SLOT_BED = "자기전"
+        val SLOT_ORDER = listOf(SLOT_MORNING, SLOT_LUNCH, SLOT_EVENING, SLOT_BED)
+    }
 }
 
 /** 요구사항의 이름(MedicationRecord)으로도 같은 약 정보를 가리킵니다. */
@@ -112,6 +152,75 @@ object VitalRules {
 
     fun verdictText(isAbnormal: Boolean): String = if (isAbnormal) "이상" else "정상"
 }
+
+/**
+ * 반려동물 병원 일정 한 건. (v0.8.0)
+ * petName: 반려동불 이름 (예: 콩이), clinicName: 동물병원 이름
+ */
+data class PetVetAppointment(
+    val id: String,
+    val petName: String,
+    val clinicName: String,
+    val date: LocalDate,
+    val time: String = "",
+    val memo: String = ""
+) {
+    fun dateText(): String = "${date.monthValue}월 ${date.dayOfMonth}일 (${weekdayKorean(date)})"
+
+    fun whenText(): String = listOf(dateText(), time).filter { it.isNotBlank() }.joinToString(" ")
+
+    fun dDayText(today: LocalDate = LocalDate.now()): String {
+        val days = ChronoUnit.DAYS.between(today, date).toInt()
+        return when {
+            days > 0 -> "${days}일 뒤"
+            days == 0 -> "오늘"
+            else -> "${-days}일 지남"
+        }
+    }
+}
+
+/** 사용자가 직접 넣은 일반 일정 한 건. (v0.8.0) */
+data class SavedSchedule(
+    val id: String,
+    val title: String,
+    val date: LocalDate,
+    val time: String = "",
+    val place: String = "",
+    val memo: String = ""
+) {
+    fun dateText(): String = "${date.monthValue}월 ${date.dayOfMonth}일 (${weekdayKorean(date)})"
+
+    fun whenText(): String = listOf(dateText(), time).filter { it.isNotBlank() }.joinToString(" ")
+
+    fun dDayText(today: LocalDate = LocalDate.now()): String {
+        val days = ChronoUnit.DAYS.between(today, date).toInt()
+        return when {
+            days > 0 -> "${days}일 뒤"
+            days == 0 -> "오늘"
+            else -> "${-days}일 지남"
+        }
+    }
+}
+
+/** 가족 공금 내역 한 건. amount 가 + 면 입금, - 면 지출. (v0.8.0) */
+data class FundEntry(
+    val id: String,
+    val title: String,
+    val amount: Long,
+    val date: LocalDate,
+    val memo: String = ""
+) {
+    fun dateText(): String = "${date.monthValue}월 ${date.dayOfMonth}일"
+
+    fun amountText(): String = (if (amount >= 0) "+" else "-") + wonText(kotlin.math.abs(amount)) + "원"
+}
+
+/** 1,250원 처럼 천 단위로 끊어 씁니다. */
+fun wonText(amount: Long): String = String.format(java.util.Locale.KOREA, "%,d", amount)
+
+/** 12월 9일 (화) 에 쓰는 요일 */
+fun weekdayKorean(date: LocalDate): String =
+    listOf("월", "화", "수", "목", "금", "토", "일")[date.dayOfWeek.value - 1]
 
 /**
  * 길안내에 쓸 지도 앱.
@@ -297,6 +406,17 @@ class GilannaeStore(context: Context) {
         private const val KEY_SAMPLE_WIPED_070 = "sample_wiped_070"
         private const val LEGACY_KEY_SAMPLE_SEEDED = "sample_seeded"
         private const val LEGACY_KEY_VITALS_SEEDED = "vitals_seeded"
+
+        // ---- v0.8.0 최근 다녀온 곳·자주 가는 곳·가족 단톡방·반려동물·일정·공금
+        private const val KEY_RECENT_PLACES = "recent_places"
+        private const val KEY_FAVORITE_PLACES = "favorite_places"
+        private const val KEY_FAMILY_CHAT_URL = "family_chat_url"
+        private const val KEY_PET_APPOINTMENTS = "pet_vet_appointments"
+        private const val KEY_SCHEDULES = "saved_schedules"
+        private const val KEY_FUND_ENTRIES = "fund_entries"
+
+        /** 최근 다녀온 곳은 이 개수까지만 기억합니다. */
+        const val MAX_RECENT_PLACES = 10
 
         /** v0.3~v0.6 이 처음 실행 때 넣던 예시 약·측정값 */
         private const val SAMPLE_MED_NAME = "혈압약"
@@ -584,7 +704,10 @@ class GilannaeStore(context: Context) {
                         daysSupply = days,
                         purpose = item.optString("purpose"),
                         dailyDoses = item.optInt("dailyDoses", 1).coerceIn(1, 3),
-                        alarmEnabled = item.optBoolean("alarmEnabled", true)
+                        alarmEnabled = item.optBoolean("alarmEnabled", true),
+                        // v0.8.0: 예전에 저장한 약에는 아래 두 값이 없습니다. (기본값으로 동작)
+                        mealTiming = item.optString("mealTiming").ifBlank { Medication.MEAL_AFTER },
+                        timeSlots = readTimeSlots(item.optJSONArray("timeSlots"))
                     )
                 )
             }
@@ -729,8 +852,244 @@ class GilannaeStore(context: Context) {
             item.put("purpose", med.purpose)
             item.put("dailyDoses", med.doses())
             item.put("alarmEnabled", med.alarmEnabled)
+            item.put("mealTiming", med.mealText())
+            item.put("timeSlots", JSONArray().apply { med.slots().forEach { put(it) } })
             array.put(item)
         }
         prefs.edit().putString(KEY_MEDICATIONS, array.toString()).apply()
+    }
+
+    /** JSON 배열에서 복용 시간대만 읽습니다. 없거나 깨졌으면 빈 목록. */
+    private fun readTimeSlots(array: JSONArray?): List<String> {
+        if (array == null) return emptyList()
+        val result = mutableListOf<String>()
+        for (index in 0 until array.length()) {
+            val slot = array.optString(index).trim()
+            if (slot in Medication.SLOT_ORDER && slot !in result) result.add(slot)
+        }
+        return result
+    }
+
+    // ======================================================== v0.8.0 최근·자주 가는 곳
+
+    /** 최근 다녀온 곳. 최근에 간 곳이 앞에 오고, 최대 [MAX_RECENT_PLACES] 개입니다. */
+    fun recentPlaces(): List<String> = readStringList(KEY_RECENT_PLACES)
+
+    /** 길안내를 시작할 때마다 목적지를 기록합니다. 같은 곳은 맨 앞으로 올립니다. */
+    fun addRecentPlace(name: String) {
+        val cleaned = name.trim()
+        if (cleaned.isEmpty()) return
+        val list = (listOf(cleaned) + recentPlaces().filter { it != cleaned }).take(MAX_RECENT_PLACES)
+        writeStringList(KEY_RECENT_PLACES, list)
+    }
+
+    fun removeRecentPlace(name: String) {
+        writeStringList(KEY_RECENT_PLACES, recentPlaces().filter { it != name })
+    }
+
+    /** 자주 가는 곳(즐겨찾기). 등록한 차례대로 보여 줍니다. */
+    fun favoritePlaces(): List<String> = readStringList(KEY_FAVORITE_PLACES)
+
+    fun isFavoritePlace(name: String): Boolean = favoritePlaces().any { it == name.trim() }
+
+    /** 이미 있으면 그대로 두고, 없으면 맨 뒤에 붙입니다. */
+    fun addFavoritePlace(name: String) {
+        val cleaned = name.trim()
+        if (cleaned.isEmpty()) return
+        val list = favoritePlaces()
+        if (list.any { it == cleaned }) return
+        writeStringList(KEY_FAVORITE_PLACES, list + cleaned)
+    }
+
+    fun removeFavoritePlace(name: String) {
+        writeStringList(KEY_FAVORITE_PLACES, favoritePlaces().filter { it != name })
+    }
+
+    // ======================================================== v0.8.0 가족 단톡방
+
+    /** 가족 오채팅방 링크. 없으면 null. */
+    fun familyChatUrl(): String? = prefs.getString(KEY_FAMILY_CHAT_URL, null)
+        ?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** 빈 값으로 저장하면 링크를 지웁니다. */
+    fun saveFamilyChatUrl(url: String) {
+        val cleaned = url.trim()
+        prefs.edit().apply {
+            if (cleaned.isEmpty()) remove(KEY_FAMILY_CHAT_URL) else putString(KEY_FAMILY_CHAT_URL, cleaned)
+        }.apply()
+    }
+
+    // ======================================================== v0.8.0 반려동물 병원 일정
+
+    /** 반려동물 병원 일정. 가까운 날짜가 앞에 옵니다. */
+    fun petAppointments(): List<PetVetAppointment> {
+        val array = runCatching { JSONArray(prefs.getString(KEY_PET_APPOINTMENTS, null) ?: "[]") }.getOrNull()
+            ?: return emptyList()
+        val result = mutableListOf<PetVetAppointment>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val id = item.optString("id").trim()
+            val petName = item.optString("petName").trim()
+            val clinicName = item.optString("clinicName").trim()
+            val date = runCatching { LocalDate.parse(item.optString("date")) }.getOrNull()
+            if (id.isEmpty() || clinicName.isEmpty() || date == null) continue
+            result.add(
+                PetVetAppointment(
+                    id = id,
+                    petName = petName,
+                    clinicName = clinicName,
+                    date = date,
+                    time = item.optString("time"),
+                    memo = item.optString("memo")
+                )
+            )
+        }
+        return result.sortedBy { it.date }
+    }
+
+    fun savePetAppointment(appointment: PetVetAppointment) {
+        val list = petAppointments().filter { it.id != appointment.id }.toMutableList()
+        list.add(appointment)
+        writePetAppointments(list)
+    }
+
+    fun removePetAppointment(id: String) {
+        writePetAppointments(petAppointments().filter { it.id != id })
+    }
+
+    private fun writePetAppointments(list: List<PetVetAppointment>) {
+        val array = JSONArray()
+        for (appointment in list.sortedBy { it.date }) {
+            val item = JSONObject()
+            item.put("id", appointment.id)
+            item.put("petName", appointment.petName)
+            item.put("clinicName", appointment.clinicName)
+            item.put("date", appointment.date.toString())
+            item.put("time", appointment.time)
+            item.put("memo", appointment.memo)
+            array.put(item)
+        }
+        prefs.edit().putString(KEY_PET_APPOINTMENTS, array.toString()).apply()
+    }
+
+    // ======================================================== v0.8.0 일정
+
+    fun schedules(): List<SavedSchedule> {
+        val array = runCatching { JSONArray(prefs.getString(KEY_SCHEDULES, null) ?: "[]") }.getOrNull()
+            ?: return emptyList()
+        val result = mutableListOf<SavedSchedule>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val id = item.optString("id").trim()
+            val title = item.optString("title").trim()
+            val date = runCatching { LocalDate.parse(item.optString("date")) }.getOrNull()
+            if (id.isEmpty() || title.isEmpty() || date == null) continue
+            result.add(
+                SavedSchedule(
+                    id = id,
+                    title = title,
+                    date = date,
+                    time = item.optString("time"),
+                    place = item.optString("place"),
+                    memo = item.optString("memo")
+                )
+            )
+        }
+        return result.sortedBy { it.date }
+    }
+
+    fun saveSchedule(schedule: SavedSchedule) {
+        val list = schedules().filter { it.id != schedule.id }.toMutableList()
+        list.add(schedule)
+        writeSchedules(list)
+    }
+
+    fun removeSchedule(id: String) {
+        writeSchedules(schedules().filter { it.id != id })
+    }
+
+    private fun writeSchedules(list: List<SavedSchedule>) {
+        val array = JSONArray()
+        for (schedule in list.sortedBy { it.date }) {
+            val item = JSONObject()
+            item.put("id", schedule.id)
+            item.put("title", schedule.title)
+            item.put("date", schedule.date.toString())
+            item.put("time", schedule.time)
+            item.put("place", schedule.place)
+            item.put("memo", schedule.memo)
+            array.put(item)
+        }
+        prefs.edit().putString(KEY_SCHEDULES, array.toString()).apply()
+    }
+
+    // ======================================================== v0.8.0 가족 공금
+
+    /** 공금 내역. 최근 날짜가 앞에 옵니다. */
+    fun fundEntries(): List<FundEntry> {
+        val array = runCatching { JSONArray(prefs.getString(KEY_FUND_ENTRIES, null) ?: "[]") }.getOrNull()
+            ?: return emptyList()
+        val result = mutableListOf<FundEntry>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            val id = item.optString("id").trim()
+            val title = item.optString("title").trim()
+            val date = runCatching { LocalDate.parse(item.optString("date")) }.getOrNull()
+            if (id.isEmpty() || title.isEmpty() || date == null) continue
+            result.add(
+                FundEntry(
+                    id = id,
+                    title = title,
+                    amount = item.optLong("amount", 0L),
+                    date = date,
+                    memo = item.optString("memo")
+                )
+            )
+        }
+        return result.sortedByDescending { it.date }
+    }
+
+    /** 지금까지 넣고 쓴 것을 더한 잔액 */
+    fun fundBalance(): Long = fundEntries().sumOf { it.amount }
+
+    fun saveFundEntry(entry: FundEntry) {
+        val list = fundEntries().filter { it.id != entry.id }.toMutableList()
+        list.add(entry)
+        writeFundEntries(list)
+    }
+
+    fun removeFundEntry(id: String) {
+        writeFundEntries(fundEntries().filter { it.id != id })
+    }
+
+    private fun writeFundEntries(list: List<FundEntry>) {
+        val array = JSONArray()
+        for (entry in list) {
+            val item = JSONObject()
+            item.put("id", entry.id)
+            item.put("title", entry.title)
+            item.put("amount", entry.amount)
+            item.put("date", entry.date.toString())
+            item.put("memo", entry.memo)
+            array.put(item)
+        }
+        prefs.edit().putString(KEY_FUND_ENTRIES, array.toString()).apply()
+    }
+
+    // ------------------------------------------------------------ 문자열 목록
+
+    private fun readStringList(key: String): List<String> {
+        val array = runCatching { JSONArray(prefs.getString(key, null) ?: "[]") }.getOrNull()
+            ?: return emptyList()
+        val result = mutableListOf<String>()
+        for (index in 0 until array.length()) {
+            val value = array.optString(index).trim()
+            if (value.isNotEmpty()) result.add(value)
+        }
+        return result
+    }
+
+    private fun writeStringList(key: String, list: List<String>) {
+        prefs.edit().putString(key, JSONArray().apply { list.forEach { put(it) } }.toString()).apply()
     }
 }

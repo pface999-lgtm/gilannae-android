@@ -10,7 +10,14 @@ data class DrugInfo(
     val name: String,
     val purpose: String,
     val aliases: List<String> = emptyList(),
-    val category: String = "기타"
+    val category: String = "기타",
+    /**
+     * v0.8.0: 흔히 처방되는 복용 방법 힌트.
+     * 확실한 약만 적어 두고, 나머지는 식약처 안내에서 받아 채웁니다. (없으면 null)
+     */
+    val dailyDoses: Int? = null,
+    val mealTiming: String? = null,
+    val timeSlots: List<String> = emptyList()
 )
 
 /**
@@ -52,8 +59,14 @@ object MedicationDictionary {
         DrugInfo("혈압약", "고혈압 관리", emptyList(), "고혈압약"),
 
         // ---------------- 고지혈증·콜레스테롤
-        DrugInfo("심바스테롤", "고지혈증·콜레스테롤 관리", listOf("심바스테롤정"), "고지혈증약"),
-        DrugInfo("심바스타틴", "고지혈증·콜레스테롤 관리", listOf("심바스타틴정", "조코", "조코정"), "고지혈증약"),
+        DrugInfo(
+            "심바스테롤", "고지혈증·콜레스테롤 관리", listOf("심바스테롤정"), "고지혈증약",
+            1, Medication.MEAL_AFTER, listOf(Medication.SLOT_EVENING)
+        ),
+        DrugInfo(
+            "심바스타틴", "고지혈증·콜레스테롤 관리", listOf("심바스타틴정", "조코", "조코정"), "고지혈증약",
+            1, Medication.MEAL_AFTER, listOf(Medication.SLOT_EVENING)
+        ),
         DrugInfo("로수바스타틴", "고지혈증·콜레스테롤 관리", listOf("로수바스타틴정"), "고지혈증약"),
         DrugInfo("크레스토", "고지혈증·콜레스테롤 관리", listOf("크레스토정"), "고지혈증약"),
         DrugInfo("리피토", "고지혈증·콜레스테롤 관리", listOf("리피토정"), "고지혈증약"),

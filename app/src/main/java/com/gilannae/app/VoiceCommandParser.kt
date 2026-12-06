@@ -48,6 +48,9 @@ sealed interface VoiceCommand {
         val daysSupply: Int?
     ) : VoiceCommand
 
+    /** "택시 불러줘", "평택대학교 택시 타고 갈래" → 택시 부르기 (목적지를 못 들었으면 null) */
+    data class CallTaxi(val destination: String?) : VoiceCommand
+
     object Goodbye : VoiceCommand
 
     data class Unknown(val raw: String) : VoiceCommand
@@ -244,6 +247,19 @@ object VoiceCommandParser {
         "할게", "할께", "할래", "할래요", "할거야", "하자", "등록할게", "등록할께"
     )
 
+    /** 택시를 부르겠다고 말할 때 쓰는 낱말 */
+    private val taxiWords = listOf("택시", "카카오t", "카카오티", "우버", "콜택시")
+
+    /** 택시를 부르는 말에서 떼어 낼 표현 (긴 것부터 지움) */
+    private val taxiRequestPhrases = listOf(
+        "택시좀불러주세요", "택시좀불러줘", "택시불러주세요", "택시불러줘", "택시불러",
+        "택시타고갈래요", "택시타고갈래", "택시타고갈게요", "택시타고갈게", "택시타고가자",
+        "택시타고갈까", "택시타고가려고", "택시타고가", "택시로갈래요", "택시로갈래",
+        "택시로갈게", "택시로가줘", "택시로가주세요", "택시갈래", "택시갈게",
+        "콜택시불러줘", "콜택시불러", "콜택시", "택시", "불러줘", "불러주세요", "불러",
+        "카카오t", "카카오티", "카카오", "우버"
+    )
+
     private val datePatterns = listOf(
         Regex("\\d{4}\\s*년\\s*\\d{1,2}\\s*월\\s*\\d{1,2}\\s*일"),
         Regex("\\d{4}-\\d{1,2}-\\d{1,2}"),
@@ -262,6 +278,9 @@ object VoiceCommandParser {
         if (text.isEmpty()) return VoiceCommand.Unknown(raw)
 
         if (isCancel(text)) return VoiceCommand.Goodbye
+
+        // 0) 택시 불러주기 ("택시 불러줘", "평택대학교 택시 타고 갈래", "택시")
+        if (isTaxiRequest(text)) return VoiceCommand.CallTaxi(extractTaxiDestination(text))
 
         // 1) 자주 가는 병원 등록
         if (text.contains("병원") && (text.contains("등록") || text.contains("저장"))) {
@@ -325,6 +344,36 @@ object VoiceCommandParser {
         val compact = normalize(raw).replace(" ", "")
         if (compact.isEmpty()) return null
         return mapAppWords.firstOrNull { compact.contains(it.first) }?.second
+    }
+
+    /** 발화가 택시를 부르는 말인지 */
+    fun isTaxiRequest(raw: String): Boolean {
+        val compact = normalize(raw).replace(" ", "")
+        if (compact.isEmpty()) return false
+        return taxiWords.any { compact.contains(it) }
+    }
+
+    /** 목적지가 아니라 택시 앱·군더더기를 가리키는 낱말 */
+    private val taxiNoiseTokens = setOf(
+        "t", "티", "로", "으로", "좀", "지금", "빨리", "한번", "일단", "제발", "카카오", "우버"
+    )
+
+    /** 택시 발화에서 목적지를 뽑습니다. 목적지를 말하지 않았으면 null. */
+    fun extractTaxiDestination(raw: String): String? {
+        var work = normalize(raw)
+        for (phrase in taxiRequestPhrases.sortedByDescending { it.length }) {
+            work = work.replace(phrase, " ")
+        }
+        val destination = extractDestination(work)
+            .split(" ")
+            .map { it.trim() }
+            .filter {
+                it.isNotEmpty() && it !in taxiNoiseTokens &&
+                    !Regex("^[a-z]?(로|으로)$").matches(it)
+            }
+            .joinToString(" ")
+            .trim()
+        return destination.ifBlank { null }
     }
 
     fun isCancel(raw: String): Boolean {

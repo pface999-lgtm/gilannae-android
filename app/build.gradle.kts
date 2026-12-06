@@ -27,8 +27,8 @@ android {
         applicationId = "com.gilannae.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.7.4"
+        versionCode = 12
+        versionName = "0.8.0"
 
         buildConfigField("String", "TAGO_API_KEY", "\"$tagoApiKey\"")
         buildConfigField("String", "TAGO_CITY_CODE", "\"31050\"")
@@ -58,6 +58,9 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.9")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // 처방전·약 봉투 사진 글자 인식 (Google ML Kit 한국어, 기기 안에서만 동작하는 무료 온디바이스)
+    implementation("com.google.mlkit:text-recognition-korean:16.0.1")
 
     // 순수 Kotlin 로직(약 이름 발음 보정 등) JVM 단위 테스트
     testImplementation("junit:junit:4.13.2")

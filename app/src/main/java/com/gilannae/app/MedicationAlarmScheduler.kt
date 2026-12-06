@@ -11,7 +11,9 @@ import java.util.Calendar
 /**
  * 약 복용 시간 알림을 예약합니다.
  *
- * 하루 복용 횟수에 따라 기본 시각이 정해집니다.
+ * v0.8.0 부터는 약마다 저장한 복용 시간대([Medication.timeSlots])에 맞춰 알림을 울립니다.
+ *   아침 08:30 · 점심 12:30 · 저녁 19:30 · 자기전 21:30
+ * 시간대를 저장하지 않은 예전 약은 하루 복용 횟수로 정합니다.
  *   하루 1번 → 08:30
  *   하루 2번 → 08:30, 19:30
  *   하루 3번 → 08:30, 12:30, 19:30
@@ -36,6 +38,26 @@ object MedicationAlarmScheduler {
     val ONCE_A_DAY = listOf(8 * 60 + 30)
     val TWICE_A_DAY = listOf(8 * 60 + 30, 19 * 60 + 30)
     val THREE_TIMES_A_DAY = listOf(8 * 60 + 30, 12 * 60 + 30, 19 * 60 + 30)
+
+    /** 시간대별 알림 시각 (v0.8.0) */
+    val SLOT_MINUTES: Map<String, Int> = linkedMapOf(
+        Medication.SLOT_MORNING to 8 * 60 + 30,
+        Medication.SLOT_LUNCH to 12 * 60 + 30,
+        Medication.SLOT_EVENING to 19 * 60 + 30,
+        Medication.SLOT_BED to 21 * 60 + 30
+    )
+
+    /** 시간대 이름으로 알림 시각 */
+    fun minutesForSlot(slot: String): Int =
+        SLOT_MINUTES[slot] ?: (8 * 60 + 30)
+
+    /** 이 약이 울릴 시각들 (아침→점심→저녁→자기전 차례) */
+    fun alarmMinutes(medication: Medication): List<Int> =
+        medication.slots().map { minutesForSlot(it) }.distinct().ifEmpty { defaultTimes(medication.doses()) }
+
+    /** "아침 08:30, 저녁 19:30" */
+    fun timesText(medication: Medication): String =
+        alarmMinutes(medication).joinToString(", ") { timeText(it) }
 
     /** 하루 복용 횟수(1/2/3)에 맞는 기본 알림 시각 */
     fun defaultTimes(dailyDoses: Int): List<Int> = when (dailyDoses.coerceIn(1, 3)) {
@@ -66,7 +88,7 @@ object MedicationAlarmScheduler {
         cancel(context, medication.name)
         if (!medication.alarmEnabled) return
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        val times = defaultTimes(medication.dailyDoses)
+        val times = alarmMinutes(medication)
         times.forEachIndexed { index, minute ->
             val pending = pendingIntent(context, medication, index, minute, PendingIntent.FLAG_UPDATE_CURRENT)
             runCatching {
@@ -80,14 +102,15 @@ object MedicationAlarmScheduler {
         }
     }
 
-    /** 약 하나의 알람을 모두 취소합니다. */
+    /** 약 하나의 알람을 모두 취소합니다. (시간대를 바꿈 예전 알람도 함께 지웁니다) */
     fun cancel(context: Context, name: String) {
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
-        defaultTimes(3).forEachIndexed { index, minute ->
+        // 시간대는 최대 4개(아침·점심·저녁·자기전)이므로 0~3번을 모두 지웁니다.
+        (0 until SLOT_MINUTES.size).forEach { index ->
             val pending = PendingIntent.getBroadcast(
                 context,
                 requestCode(name, index),
-                alarmIntent(context, name, "", minute, index),
+                alarmIntent(context, name, "", 8 * 60 + 30, index),
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
             )
             if (pending != null) {

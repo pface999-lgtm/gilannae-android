@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  처방전·약 봉투 사진을 카메라로 찍을 때 쓰는 임시 파일 위치. (v0.8.0)
+  사진은 앱의 cache/photos 폴더에 잠깐 저장했다가 글자를 읽고 나면 지웁니다.
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path
+        name="prescription_photos"
+        path="photos/" />
+    <files-path
+        name="saved_photos"
+        path="photos/" />
+</paths>

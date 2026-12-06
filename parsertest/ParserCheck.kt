@@ -91,6 +91,15 @@ fun main() {
     expect("평택대학교 도보", VoiceCommand.FindRoute("평택대학교", TravelMode.WALK))
     expect("부천역까지", VoiceCommand.DestinationOnly("부천역"))
 
+    // ------------------------------------------------ 택시 부르기 (v0.8.0)
+    expect("택시 불러줘", VoiceCommand.CallTaxi(null))
+    expect("택시", VoiceCommand.CallTaxi(null))
+    expect("콜택시 좀 불러줘", VoiceCommand.CallTaxi(null))
+    expect("평택대학교 택시 타고 갈래", VoiceCommand.CallTaxi("평택대학교"))
+    expect("부천역까지 택시 불러줘", VoiceCommand.CallTaxi("부천역"))
+    expect("병원까지 택시", VoiceCommand.CallTaxi("병원"))
+    expect("카카오 T로 택시 불러줘", VoiceCommand.CallTaxi(null))
+
     // ------------------------------------------------ 지도 앱·종료
     expect("네이버 지도", VoiceCommand.SelectMapApp(com.gilannae.app.PreferredMapApp.NAVER))
     expect("티맵으로 바꿔줘", VoiceCommand.SelectMapApp(com.gilannae.app.PreferredMapApp.TMAP))

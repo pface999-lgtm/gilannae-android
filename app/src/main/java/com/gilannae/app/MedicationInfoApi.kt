@@ -19,7 +19,11 @@ data class DrugLookup(
     val company: String = "",
     val otcType: String = "",
     val dailyDoses: Int? = null,
-    val source: String = ""
+    val source: String = "",
+    /** v0.8.0: 식전/식후 (언급이 없으면 null) */
+    val mealTiming: String? = null,
+    /** v0.8.0: 복용 시간대 (아침·점심·저녁·자기전) */
+    val timeSlots: List<String> = emptyList()
 )
 
 /** 약 이름 입력칸 아래에 띄우는 자동완성 후보 한 건 */
@@ -28,7 +32,10 @@ data class DrugSuggestion(
     val company: String = "",
     val otcType: String = "",
     val purpose: String = "",
-    val dailyDoses: Int? = null
+    val dailyDoses: Int? = null,
+    /** v0.8.0: 식전/식후, 복용 시간대 */
+    val mealTiming: String? = null,
+    val timeSlots: List<String> = emptyList()
 )
 
 /**
@@ -162,13 +169,16 @@ object MedicationInfoApi {
             .sortedByDescending { it.second }
             .map { (item, _) ->
                 val ee = item.optString("EE_DOC_DATA").orEmpty()
-                val ud = item.optString("UD_DOC_DATA").orEmpty()
+                val usage = cleanText(item.optString("UD_DOC_DATA").orEmpty())
+                val doses = DoseText.dailyDoses(usage)
                 DrugSuggestion(
                     name = item.optString("ITEM_NAME").trim(),
                     company = item.optString("ENTP_NAME").trim(),
                     otcType = item.optString("ETC_OTC_CODE").trim(),
                     purpose = summaryFromEffectDoc(ee),
-                    dailyDoses = dailyDosesFromUsageDoc(ud)
+                    dailyDoses = doses,
+                    mealTiming = DoseText.mealTiming(usage),
+                    timeSlots = if (doses == null) emptyList() else DoseText.timeSlots(usage, doses)
                 )
             }
             .distinctBy { it.name }
@@ -176,14 +186,20 @@ object MedicationInfoApi {
     }
 
     /** "허가정보" 한 건을 [DrugLookup] 으로 */
-    private fun toLookup(item: JSONObject): DrugLookup = DrugLookup(
-        name = item.optString("ITEM_NAME").trim(),
-        purpose = summaryFromEffectDoc(item.optString("EE_DOC_DATA").orEmpty()),
-        company = item.optString("ENTP_NAME").trim(),
-        otcType = item.optString("ETC_OTC_CODE").trim(),
-        dailyDoses = dailyDosesFromUsageDoc(item.optString("UD_DOC_DATA").orEmpty()),
-        source = "식약처 전문의약품 허가정보"
-    )
+    private fun toLookup(item: JSONObject): DrugLookup {
+        val usage = cleanText(item.optString("UD_DOC_DATA").orEmpty())
+        val doses = DoseText.dailyDoses(usage)
+        return DrugLookup(
+            name = item.optString("ITEM_NAME").trim(),
+            purpose = summaryFromEffectDoc(item.optString("EE_DOC_DATA").orEmpty()),
+            company = item.optString("ENTP_NAME").trim(),
+            otcType = item.optString("ETC_OTC_CODE").trim(),
+            dailyDoses = doses,
+            source = "식약처 전문의약품 허가정보",
+            mealTiming = DoseText.mealTiming(usage),
+            timeSlots = if (doses == null) emptyList() else DoseText.timeSlots(usage, doses)
+        )
+    }
 
     /** 조회어와 가장 비슷한 제품을 고릅니다. (여러 건이 오면 이름 유사도 순) */
     private fun bestItem(query: String, items: JSONArray): JSONObject {
@@ -245,11 +261,17 @@ object MedicationInfoApi {
         if (effect.isEmpty()) return Result(null, "'$query' 의 효능 정보가 비어 있어요")
 
         val purpose = firstSentence(effect, 70)
+        // e약은요의 "사용법"(useMethodQesitm)에도 복용 횟수·식전식후가 적혀 있습니다. (v0.8.0)
+        val usage = cleanText(first.optString("useMethodQesitm").orEmpty())
+        val doses = DoseText.dailyDoses(usage)
         val drug = DrugLookup(
             name = itemName,
             purpose = purpose,
             company = first.optString("entpName").trim(),
-            source = "식약처 e약은요"
+            source = "식약처 e약은요",
+            dailyDoses = doses,
+            mealTiming = DoseText.mealTiming(usage),
+            timeSlots = if (doses == null) emptyList() else DoseText.timeSlots(usage, doses)
         )
         return Result(drug, "식약처 e약은요에서 '${itemName}' 정보를 찾았어요")
     }
@@ -294,31 +316,30 @@ object MedicationInfoApi {
         return ""
     }
 
-    /** 용법·용량 문서에서 "1일 1회/2회/3회" 를 뽑습니다. 없으면 null. */
+    /**
+     * 용법·용량 문서에서 "1일 1회/2회/3회" 를 뽑습니다. 없으면 null.
+     * (v0.8.0 부터 [DoseText] 가 "하루 두 번", "매 식후", "아침·저녁" 같은 표현까지 함께 읽습니다)
+     */
     internal fun dailyDosesFromUsageDoc(xml: String): Int? {
-        if (xml.isBlank()) return null
         val text = cleanText(xml)
         if (text.isBlank()) return null
+        // v0.8.0: "하루 두 번", "매 식후", "아침·저녁" 같은 표현까지 DoseText 가 함께 읽습니다.
+        return DoseText.dailyDoses(text)
+    }
 
-        val counts = mutableMapOf<Int, Int>()
-        val firstAt = mutableMapOf<Int, Int>()
-        val patterns = listOf(
-            Regex("1\\s*일\\s*([1-3])\\s*회"),
-            Regex("하루\\s*([1-3])\\s*회"),
-            Regex("1\\s*일\\s*([1-3])\\s*[~～\\-]\\s*[1-3]\\s*회")
-        )
-        for (pattern in patterns) {
-            for (match in pattern.findAll(text)) {
-                val dose = match.groupValues[1].toIntOrNull() ?: continue
-                counts[dose] = (counts[dose] ?: 0) + 1
-                firstAt.putIfAbsent(dose, match.range.first)
-            }
-        }
-        if (counts.isEmpty()) return null
-        // 가장 많이 나온 횟수. 같으면 문서에 먼저 나온 쪽.
-        return counts.entries
-            .sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenBy { firstAt[it.key] ?: Int.MAX_VALUE })
-            .firstOrNull()?.key
+    /** 용법·용량 문서에서 식전/식후. 언급이 없으면 null. (v0.8.0) */
+    internal fun mealTimingFromUsageDoc(xml: String): String? {
+        val text = cleanText(xml)
+        if (text.isBlank()) return null
+        return DoseText.mealTiming(text)
+    }
+
+    /** 용법·용량 문서에서 복용 시간대. 하루 횟수를 모르면 빈 목록. (v0.8.0) */
+    internal fun timeSlotsFromUsageDoc(xml: String): List<String> {
+        val text = cleanText(xml)
+        if (text.isBlank()) return emptyList()
+        val doses = DoseText.dailyDoses(text) ?: return emptyList()
+        return DoseText.timeSlots(text, doses)
     }
 
     // ------------------------------------------------------------------ 글 다듬기

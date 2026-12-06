@@ -7,9 +7,11 @@ import android.location.Geocoder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -33,22 +35,30 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DirectionsBus
 import androidx.compose.material.icons.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.LocalTaxi
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Medication
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Pets
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Train
 import androidx.compose.material.icons.filled.VolunteerActivism
+import androidx.compose.material.icons.filled.Widgets
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -86,6 +96,7 @@ import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +109,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -246,6 +258,56 @@ class GilannaeUiState {
 
     /** 복용 알림을 눌러 앱이 열렸을 때 큰 글씨로 보여 줄 안내 */
     var medicationReminder by mutableStateOf<MedicationReminderUi?>(null)
+
+    // ============================================== v0.8.0 새 기능
+
+    /** 뒤로가기 버튼으로 돌아갈 화면 기록 (예: route → navigation → home) */
+    var pageHistory by mutableStateOf<List<String>>(emptyList())
+
+    /** 최근 다녀온 곳 (최근 것이 앞, 최대 10개) */
+    var recentPlaces by mutableStateOf<List<String>>(emptyList())
+
+    /** 자주 가는 곳 (즐겨찾기) */
+    var favoritePlaces by mutableStateOf<List<String>>(emptyList())
+
+    /** 길찾기 화면에서 자주 가는 곳을 직접 입력해 추가할 때 */
+    var placeInput by mutableStateOf("")
+
+    /** 가족 오픈체팅방 링크 (없으면 빈 값) */
+    var familyChatUrl by mutableStateOf("")
+    var familyChatDialogOpen by mutableStateOf(false)
+    var familyChatDraft by mutableStateOf("")
+
+    /** 위젯 추가·삼성 측면 버튼 설정 안내 창 */
+    var widgetGuideOpen by mutableStateOf(false)
+
+    /** 택시 부르기 창 */
+    var taxiDialogOpen by mutableStateOf(false)
+    var taxiDestination by mutableStateOf("")
+
+    /** 기기에 깔려 있는 택시 앱 이름 (카카오 T / 우버) */
+    var taxiApps by mutableStateOf<List<String>>(emptyList())
+
+    /** 처방전 사진을 읽는 중인지 */
+    var ocrReading by mutableStateOf(false)
+
+    /** 처방전 사진 읽기 결과 확인 창. null 이면 닫혀 있습니다. */
+    var ocrConfirm by mutableStateOf<PrescriptionOcrUi?>(null)
+
+    /** 사용자가 직접 넣은 일정 */
+    var schedules by mutableStateOf<List<SavedSchedule>>(emptyList())
+
+    /** 반려동물 병원 일정 */
+    var petAppointments by mutableStateOf<List<PetVetAppointment>>(emptyList())
+
+    /** 가족 공금 내역·잔액 */
+    var fundEntries by mutableStateOf<List<FundEntry>>(emptyList())
+    var fundBalance by mutableStateOf(0L)
+
+    /** 일정·반려동물·공금 입력 창 (null 이면 닫혀 있음) */
+    var scheduleForm by mutableStateOf<ScheduleFormUi?>(null)
+    var petForm by mutableStateOf<PetFormUi?>(null)
+    var fundForm by mutableStateOf<FundFormUi?>(null)
 }
 
 /** 홈 화면 위 알림 배너 한 줄 (혜택 화면으로 누르면 이동) */
@@ -274,7 +336,13 @@ data class MedicationConfirmUi(
     /** 허가된 제품 이름 (내장 사전 이름과 다를 때만) */
     val licenseName: String = "",
     /** 내장 사전 효능과 별개로 함께 보여 줄 식약처 효능 요약 */
-    val apiNote: String = ""
+    val apiNote: String = "",
+    /** v0.8.0: 식전 / 식후 / 식사 무관 */
+    val mealTiming: String = Medication.MEAL_AFTER,
+    /** v0.8.0: 복용 시간대 */
+    val timeSlots: List<String> = emptyList(),
+    /** v0.8.0: 자동으로 채웠다는 안내 (식약처 안내 기준) */
+    val doseHint: String = ""
 )
 
 /** 직접 입력으로 약을 등록할 때 쓰는 입력값 */
@@ -296,7 +364,17 @@ data class MedicationFormUi(
     /** 🔍 조회 결과 (업체·전문/일반·효능·복용 횟수) */
     val lookupNote: String = "",
     val company: String = "",
-    val otcType: String = ""
+    val otcType: String = "",
+    /** v0.8.0: 식전 / 식후 / 식사 무관 */
+    val mealTiming: String = Medication.MEAL_AFTER,
+    /** v0.8.0: 복용 시간대 (비어 있으면 하루 횟수에 맞춰 자동) */
+    val timeSlots: List<String> = emptyList(),
+    /** 사용자가 시간대를 직접 만졌는지 (자동 채우기를 멈춥니다) */
+    val slotsTouched: Boolean = false,
+    /** "✅ 식약처 안내 기준: 하루 2번 · 아침·저녁 · 식후로 자동 선택됨" 같은 안내 */
+    val doseHint: String = "",
+    /** 자동 선택 안내를 식약처 안내에서 받은 것인지 */
+    val doseHintFromApi: Boolean = false
 )
 
 /** 복용 알림을 눌러 열렸을 때의 안내 */
@@ -306,10 +384,53 @@ data class MedicationReminderUi(
     val timeText: String
 )
 
+/** 처방전 사진 읽기 결과 확인 창의 내용 (v0.8.0) */
+data class PrescriptionOcrUi(
+    /** 사진에서 읽은 글자 그대로 (못 찾았을 때 직접 입력에 쓸 수 있게 보여 줍니다) */
+    val rawText: String = "",
+    val items: List<PrescriptionDrug> = emptyList(),
+    /** 사진에서 하나도 못 찾았는지 */
+    val nothingFound: Boolean = false,
+    /** 안내 문구 */
+    val notice: String = ""
+)
+
+/** 일정 추가 입력값 */
+data class ScheduleFormUi(
+    val title: String = "",
+    val date: String = LocalDate.now().toString(),
+    val time: String = "",
+    val place: String = "",
+    val error: String = ""
+)
+
+/** 반려동물 병원 일정 추가 입력값 */
+data class PetFormUi(
+    val petName: String = "",
+    val clinicName: String = "",
+    val date: String = LocalDate.now().toString(),
+    val time: String = "",
+    val memo: String = "",
+    val error: String = ""
+)
+
+/** 가족 공금 내역 추가 입력값 */
+data class FundFormUi(
+    val title: String = "",
+    /** 받은 돈이면 +, 쓴 돈이면 - */
+    val deposit: Boolean = true,
+    val amount: String = "",
+    val date: String = LocalDate.now().toString(),
+    val error: String = ""
+)
+
 class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_WOKE_BY_VOICE = "com.gilannae.app.extra.WOKE_BY_VOICE"
+
+        /** 바탕화면 위젯을 눌러 열렸을 때: 바로 음성 듣기를 시작합니다. (v0.8.0) */
+        const val EXTRA_AUTO_VOICE = "com.gilannae.app.extra.AUTO_VOICE"
 
         /** 복용 알림을 눌러 열렸을 때 받는 값 ("이름|효능|시각") */
         const val EXTRA_MEDICATION_DOSE = MedicationAlarmReceiver.EXTRA_MEDICATION_DOSE
@@ -351,6 +472,17 @@ class MainActivity : ComponentActivity() {
     private var retryCount = 0
     private var medDraft = MedicationDraft()
 
+    // ------------------------------------------------------- v0.8.0 사진·택시·뒤로가기
+
+    /** 처방전을 찍으면 잠깐 저장할 사진 파일 */
+    private var prescriptionPhotoFile: File? = null
+
+    /** 뒤로가기를 두 번 눌러야 앱을 종료할 때, 마지막으로 누른 시각 */
+    private var lastBackPressedAt = 0L
+
+    /** 기기에 깔려 있는지 확인할 택시 앱 (이름 → 패키지) */
+    private val taxiAppPackages = listOf("카카오 T" to "com.kakao.taxi", "우버" to "com.ubercab")
+
     /**
      * 약 등록 도중 모아 두는 값.
      * heardAs 는 음성인식이 받아 적은 그대로, fromDictionary 는 사전에서 찾았는지 여부입니다.
@@ -365,7 +497,10 @@ class MainActivity : ComponentActivity() {
         val heardAs: String = "",
         val fromDictionary: Boolean = false,
         /** 저장된 약을 고치는 중이면 원래 이름 (저장할 때 이름이 바뀌었으면 예전 항목을 지웁니다) */
-        val originalName: String? = null
+        val originalName: String? = null,
+        /** v0.8.0: 식전/식후와 복용 시간대 */
+        val mealTiming: String = Medication.MEAL_AFTER,
+        val timeSlots: List<String> = emptyList()
     )
 
     private val permissionLauncher =
@@ -390,6 +525,28 @@ class MainActivity : ComponentActivity() {
                 "알림 권한이 없어 약 드실 시간을 알려 드리지 못해요. 설정 > 앱 > 길안내 > 알림에서 허용해 주세요."
             }
         }
+
+    /** 처방전·약 봉투 사진 찍기 (v0.8.0) */
+    private val prescriptionCameraLauncher =
+        registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+            val uri = prescriptionPhotoUri
+            if (!saved || uri == null) {
+                ui.notice = "사진을 찍지 않았어요."
+                deletePrescriptionPhoto()
+                return@registerForActivityResult
+            }
+            readPrescriptionPhoto(uri)
+        }
+
+    /** 앨범에서 처방전 사진 고르기 (v0.8.0) */
+    private val prescriptionGalleryLauncher =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            readPrescriptionPhoto(uri)
+        }
+
+    /** 카메라로 찍은 사진의 임시 주소 */
+    private var prescriptionPhotoUri: Uri? = null
 
     // ------------------------------------------------------------------ 생성
 
@@ -441,6 +598,11 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_WOKE_BY_VOICE)
             startVoiceSession(withReminder = true)
         }
+        // 바탕화면 위젯을 눌러 열렸으면 바로 음성 듣기부터 시작합니다. (v0.8.0)
+        if (savedInstanceState == null && intent.getBooleanExtra(EXTRA_AUTO_VOICE, false)) {
+            intent.removeExtra(EXTRA_AUTO_VOICE)
+            startVoiceSession(withReminder = false)
+        }
         if (savedInstanceState == null) {
             handleMedicationAlarmIntent(intent)
         }
@@ -452,6 +614,10 @@ class MainActivity : ComponentActivity() {
         if (isVoiceLaunch(intent)) {
             intent.removeExtra(EXTRA_WOKE_BY_VOICE)
             startVoiceSession(withReminder = true)
+        }
+        if (intent.getBooleanExtra(EXTRA_AUTO_VOICE, false)) {
+            intent.removeExtra(EXTRA_AUTO_VOICE)
+            startVoiceSession(withReminder = false)
         }
         handleMedicationAlarmIntent(intent)
     }
@@ -489,6 +655,15 @@ class MainActivity : ComponentActivity() {
         ui.vitals = store.vitals()
         ui.familyVitalsLinked = store.isFamilyLinked()
         ui.preferredMapApp = store.preferredMapApp()
+
+        // v0.8.0: 최근/자주 가는 곳·가족 단톡방·일정·반려동물·공금
+        ui.recentPlaces = store.recentPlaces()
+        ui.favoritePlaces = store.favoritePlaces()
+        ui.familyChatUrl = store.familyChatUrl().orEmpty()
+        ui.schedules = store.schedules()
+        ui.petAppointments = store.petAppointments()
+        ui.fundEntries = store.fundEntries()
+        ui.fundBalance = store.fundBalance()
 
         // 로그인한 사용자가 있으면 생년월일로 만 나이를 계산해 복지 혜택에 바로 반영합니다.
         val profile = store.currentUser()
@@ -554,6 +729,7 @@ class MainActivity : ComponentActivity() {
             stage = Stage.DESTINATION
             ui.pendingDestination = null
             ui.page = "home"
+            ui.pageHistory = emptyList()
             ui.notice = ""
             ui.lastHeard = ""
 
@@ -694,6 +870,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is VoiceCommand.HospitalRoute -> handleHospitalRoute(command.mode)
+            is VoiceCommand.CallTaxi -> openTaxiDialog(command.destination)
             is VoiceCommand.RegisterHospital -> {
                 val name = command.hospitalName
                 if (name == null) askHospitalName() else saveHospitalName(name)
@@ -754,7 +931,10 @@ class MainActivity : ComponentActivity() {
         ui.mode = mode
         ui.pendingDestination = destination
         ui.pendingMode = mode
-        ui.page = "route"
+        showPage("route")
+
+        // 길안내를 할 때마다 최근 다녀온 곳에 저장합니다. (최대 10개, v0.8.0)
+        saveRecentPlace(destination)
 
         // 목적지가 바뀌면 실시간 정보도 새로 받습니다.
         ui.selectedBusStop = null
@@ -980,6 +1160,7 @@ class MainActivity : ComponentActivity() {
 
     fun goHome() {
         ui.page = "home"
+        ui.pageHistory = emptyList()
         stage = Stage.IDLE
         voice.stopListening()
     }
@@ -1090,8 +1271,10 @@ class MainActivity : ComponentActivity() {
         } else {
             "${confirm.name} 맞으신가요?"
         }
+        val slots = confirm.timeSlots.ifEmpty { defaultTimeSlotsFor(confirm.dailyDoses) }.joinToString("·")
         return "$head 효능은 ${purposeText}입니다. 복용은 하루 ${confirm.dailyDoses}번, " +
-            "${MedicationAlarmScheduler.timesText(confirm.dailyDoses)} 알림입니다. 맞으면 맞아요, 라고 말씀해 주세요."
+            "$slots ${confirm.mealTiming}, ${MedicationAlarmScheduler.timesText(confirm.dailyDoses)} 알림입니다. " +
+            "맞으면 맞아요, 라고 말씀해 주세요."
     }
 
     /** 등록 전 확인 카드를 띄우고 TTS 로 읽어 줍니다. (저장은 [confirmMedicationDraft] 에서) */
@@ -1101,13 +1284,17 @@ class MainActivity : ComponentActivity() {
             askMedicationName()
             return
         }
+        val doses = medDraft.dailyDoses.coerceIn(1, 3)
+        val slots = medDraft.timeSlots.ifEmpty { defaultTimeSlotsFor(doses) }
         val confirm = MedicationConfirmUi(
             name = name,
             purpose = medDraft.purpose.trim(),
-            dailyDoses = medDraft.dailyDoses.coerceIn(1, 3),
+            dailyDoses = doses,
             heardAs = medDraft.heardAs,
             prescribedDate = medDraft.prescribedDate ?: LocalDate.now(),
-            daysSupply = medDraft.daysSupply?.takeIf { it > 0 } ?: 30
+            daysSupply = medDraft.daysSupply?.takeIf { it > 0 } ?: 30,
+            mealTiming = medDraft.mealTiming,
+            timeSlots = slots
         )
         ui.medicationConfirm = confirm
         stage = Stage.MED_CONFIRM
@@ -1115,7 +1302,7 @@ class MainActivity : ComponentActivity() {
         val speech = medicationConfirmSpeech(confirm)
         // 음성으로 등록하던 중이면 삐 소리 뒤에 "맞아요" 라고 답할 수 있게 바로 듣습니다.
         if (listenForAnswer) speakAndListen(speech) else speakOnly(speech)
-        // 내장 사전에 있든 없든, 식약처에서 업체·전문/일반·효능을 받아 확인 카드를 채웁니다.
+        // 내장 사전에 있든 없든, 식약처에서 업체·전문/일반·효능·복용 방법을 받아 확인 카드를 채웁니다.
         // (미승인·오프라인은 조용히 건너뛰고 내장 사전·직접 입력으로 이어 갑니다)
         lookupDrugInfoOnline(name)
     }
@@ -1140,6 +1327,9 @@ class MainActivity : ComponentActivity() {
             ui.medicationConfirm = confirm.copy(
                 purpose = purpose,
                 dailyDoses = doses,
+                mealTiming = drug.mealTiming ?: confirm.mealTiming,
+                timeSlots = drug.timeSlots.ifEmpty { confirm.timeSlots },
+                doseHint = doseHintText(drug.dailyDoses, drug.mealTiming, drug.timeSlots),
                 company = drug.company,
                 otcType = drug.otcType,
                 licenseName = drug.name.takeIf {
@@ -1151,7 +1341,12 @@ class MainActivity : ComponentActivity() {
                     ""
                 }
             )
-            medDraft = medDraft.copy(purpose = purpose, dailyDoses = doses)
+            medDraft = medDraft.copy(
+                purpose = purpose,
+                dailyDoses = doses,
+                mealTiming = drug.mealTiming ?: medDraft.mealTiming,
+                timeSlots = drug.timeSlots.ifEmpty { medDraft.timeSlots }
+            )
             ui.notice = result.message
         }
     }
@@ -1165,7 +1360,10 @@ class MainActivity : ComponentActivity() {
         medDraft = medDraft.copy(
             name = confirm.name.trim(),
             purpose = confirm.purpose.trim(),
-            dailyDoses = confirm.dailyDoses.coerceIn(1, 3)
+            dailyDoses = confirm.dailyDoses.coerceIn(1, 3),
+            mealTiming = confirm.mealTiming,
+            timeSlots = if (confirm.timeSlots.isEmpty()) defaultTimeSlotsFor(confirm.dailyDoses)
+                else confirm.timeSlots
         )
         stage = Stage.IDLE
         if (medDraft.name.isNullOrBlank()) {
@@ -1198,7 +1396,26 @@ class MainActivity : ComponentActivity() {
     }
 
     fun updateMedicationConfirmDoses(doses: Int) {
-        ui.medicationConfirm = ui.medicationConfirm?.copy(dailyDoses = doses.coerceIn(1, 3))
+        val confirm = ui.medicationConfirm ?: return
+        val safe = doses.coerceIn(1, 3)
+        ui.medicationConfirm = confirm.copy(
+            dailyDoses = safe,
+            timeSlots = if (confirm.timeSlots.size == safe) confirm.timeSlots else defaultTimeSlotsFor(safe)
+        )
+    }
+
+    /** 확인 카드에서 식전/식후를 바꿉니다. (v0.8.0) */
+    fun updateMedicationConfirmMealTiming(value: String) {
+        ui.medicationConfirm = ui.medicationConfirm?.copy(mealTiming = value)
+    }
+
+    /** 확인 카드에서 아침·점심·저녁·자기전을 켜고 끕니다. (v0.8.0) */
+    fun toggleMedicationConfirmSlot(slot: String) {
+        val confirm = ui.medicationConfirm ?: return
+        val current = confirm.timeSlots.toMutableList()
+        if (current.contains(slot)) current.remove(slot) else current.add(slot)
+        val ordered = Medication.SLOT_ORDER.filter { it in current }
+        ui.medicationConfirm = confirm.copy(timeSlots = ordered)
     }
 
     /** 고친 내용을 반영하고 다시 확인 카드로 돌아갑니다. (고친 이름도 사전에서 다시 찾아 봅니다) */
@@ -1264,7 +1481,10 @@ class MainActivity : ComponentActivity() {
             dailyDoses = med.doses(),
             prescribedDate = med.prescribedDateText(),
             daysSupply = med.daysSupply.toString(),
-            alarmEnabled = med.alarmEnabled
+            alarmEnabled = med.alarmEnabled,
+            mealTiming = med.mealText(),
+            timeSlots = med.slots(),
+            slotsTouched = true
         )
     }
 
@@ -1297,7 +1517,14 @@ class MainActivity : ComponentActivity() {
         }
 
         val local = MedicationDictionary.suggestions(query, 3).map { drug ->
-            DrugSuggestion(name = drug.name, purpose = drug.purpose, otcType = drug.category)
+            DrugSuggestion(
+                name = drug.name,
+                purpose = drug.purpose,
+                otcType = drug.category,
+                dailyDoses = drug.dailyDoses,
+                mealTiming = drug.mealTiming,
+                timeSlots = drug.timeSlots
+            )
         }
         ui.medicationForm = form.copy(suggestions = local, suggestBusy = true)
 
@@ -1326,10 +1553,21 @@ class MainActivity : ComponentActivity() {
         val form = ui.medicationForm ?: return
         val fromApi = suggestion.company.isNotBlank() || suggestion.otcType == "전문의약품"
         val filledName = if (fromApi) shortProductName(suggestion.name) else suggestion.name
+        // v0.8.0: 하루 횟수·식전식후·시간대를 찾은 대로 바로 체크합니다.
+        val doses = suggestion.dailyDoses?.coerceIn(1, 3)
+        val meal = suggestion.mealTiming
+        val slots = if (suggestion.timeSlots.isNotEmpty()) suggestion.timeSlots
+            else if (doses != null) defaultTimeSlotsFor(doses) else emptyList()
+        val hint = doseHintText(doses, meal, slots, if (fromApi) "식약처 안내 기준" else "내장 사전 기준")
         ui.medicationForm = form.copy(
             name = filledName.ifBlank { suggestion.name },
             purpose = suggestion.purpose.ifBlank { form.purpose },
-            dailyDoses = suggestion.dailyDoses?.coerceIn(1, 3) ?: form.dailyDoses,
+            dailyDoses = doses ?: form.dailyDoses,
+            mealTiming = meal ?: form.mealTiming,
+            timeSlots = slots.ifEmpty { form.timeSlots },
+            slotsTouched = false,
+            doseHint = hint,
+            doseHintFromApi = hint.isNotBlank(),
             nameTouched = false,
             suggestions = emptyList(),
             suggestBusy = false,
@@ -1347,6 +1585,24 @@ class MainActivity : ComponentActivity() {
             },
             error = ""
         )
+    }
+
+    /**
+     * "✅ 식약처 안내 기준: 하루 2번 · 아침·저녁 · 식후로 자동 선택됨"
+     * 아무 것도 못 찾았으면 빈 문자열.
+     */
+    private fun doseHintText(
+        doses: Int?,
+        meal: String?,
+        slots: List<String>,
+        source: String = "식약처 안내 기준"
+    ): String {
+        val parts = mutableListOf<String>()
+        if (doses != null) parts.add("하루 ${doses}번")
+        if (slots.isNotEmpty()) parts.add(slots.joinToString("·"))
+        if (!meal.isNullOrBlank() && meal != Medication.MEAL_ANY) parts.add(meal)
+        if (parts.isEmpty()) return ""
+        return "✅ $source: " + parts.joinToString(" · ") + "으로 자동 선택됨"
     }
 
     /** 🔍 약 정보 조회: 입력한 이름으로 식약처에서 효능·업체·복용 횟수를 받아 옵니다. */
@@ -1378,12 +1634,19 @@ class MainActivity : ComponentActivity() {
                 } else {
                     ""
                 }
+                val doses = drug.dailyDoses?.coerceIn(1, 3)
+                val slots = if (drug.timeSlots.isNotEmpty()) drug.timeSlots
+                    else if (doses != null) defaultTimeSlotsFor(doses) else emptyList()
+                val hint = doseHintText(doses, drug.mealTiming, slots)
                 current.copy(
                     lookupBusy = false,
                     purpose = drug.purpose.ifBlank { current.purpose },
-                    dailyDoses = drug.dailyDoses?.coerceIn(1, 3) ?: current.dailyDoses,
-                    company = drug.company,
-                    otcType = drug.otcType,
+                    dailyDoses = doses ?: current.dailyDoses,
+                    mealTiming = drug.mealTiming ?: current.mealTiming,
+                    timeSlots = slots.ifEmpty { current.timeSlots },
+                    slotsTouched = false,
+                    doseHint = hint,
+                    doseHintFromApi = hint.isNotBlank(),
                     lookupNote = note,
                     nameTouched = false,
                     suggestions = emptyList(),
@@ -1438,7 +1701,9 @@ class MainActivity : ComponentActivity() {
             alarmEnabled = form.alarmEnabled,
             heardAs = if (match != null && match.drug.name != name) name else "",
             fromDictionary = match != null,
-            originalName = ui.medicationEditingName
+            originalName = ui.medicationEditingName,
+            mealTiming = form.mealTiming,
+            timeSlots = form.timeSlots.ifEmpty { defaultTimeSlotsFor(form.dailyDoses) }
         )
         ui.medicationForm = null
         ui.medicationEditingName = null
@@ -1454,7 +1719,7 @@ class MainActivity : ComponentActivity() {
         if (enabled) ensureNotificationPermission(quiet = false)
         refreshSavedData()
         announce(
-            if (enabled) "${name} 복용 알림을 켰습니다. ${MedicationAlarmScheduler.timesText(med.doses())}에 알려 드려요."
+            if (enabled) "${name} 복용 알림을 켰습니다. ${MedicationAlarmScheduler.timesText(med)}에 알려 드려요."
             else "${name} 복용 알림을 껐습니다."
         )
     }
@@ -1514,7 +1779,9 @@ class MainActivity : ComponentActivity() {
             daysSupply = days,
             purpose = medDraft.purpose.trim(),
             dailyDoses = medDraft.dailyDoses.coerceIn(1, 3),
-            alarmEnabled = medDraft.alarmEnabled
+            alarmEnabled = medDraft.alarmEnabled,
+            mealTiming = medDraft.mealTiming,
+            timeSlots = medDraft.timeSlots.ifEmpty { defaultTimeSlotsFor(medDraft.dailyDoses) }
         )
         // 이름을 바꿔 저장하는 경우 예전 이름의 약과 알람을 지우고 새 이름으로 넣습니다.
         val original = medDraft.originalName
@@ -1532,7 +1799,8 @@ class MainActivity : ComponentActivity() {
         val left = medication.daysLeft()
         val leftText = if (left > 0) "${left}일 뒤에 떨어집니다" else "오늘 다 떨어집니다"
         val alarmText = if (medication.alarmEnabled) {
-            "하루 ${medication.doses()}번, ${MedicationAlarmScheduler.timesText(medication.doses())}에 알려 드립니다"
+            "하루 ${medication.doses()}번, ${medication.slotsText()} ${medication.mealText()}, " +
+                "${MedicationAlarmScheduler.timesText(medication)}에 알려 드립니다"
         } else {
             "복용 알림은 꺼 두었습니다"
         }
@@ -1569,11 +1837,565 @@ class MainActivity : ComponentActivity() {
         ui.medicationReminder = null
     }
 
+    // ============================================================ v0.8.0 뒤로가기
+
+    /**
+     * 화면을 이동할 때 지나온 화면을 쌓아 둡니다.
+     * 그래서 뒤로가기 버튼을 누르면 앱이 꺼지지 않고 전 단계로 돌아갑니다.
+     * (예: route → navigation → home, profile_edit → profile → home)
+     */
+    fun showPage(page: String) {
+        if (ui.page == page) return
+        ui.pageHistory = ui.pageHistory + ui.page
+        ui.page = page
+    }
+
+    /**
+     * 안드로이드 뒤로가기(하단 버튼·제스처)를 받습니다. (v0.8.0)
+     * 1) 열린 창이 있으면 닫기
+     * 2) 지나온 화면이 있으면 그 화면으로
+     * 3) 홈이 아니면 홈으로
+     * 4) 홈이면 한 번 더 눌러야 종료 (2초 안에 두 번)
+     */
+    fun handleBackPressed() {
+        if (closeTopWindow()) return
+
+        if (ui.pageHistory.isNotEmpty()) {
+            val previous = ui.pageHistory.last()
+            ui.pageHistory = ui.pageHistory.dropLast(1)
+            ui.page = previous
+            stage = Stage.IDLE
+            voice.stopListening()
+            return
+        }
+
+        if (ui.page != "home") {
+            ui.page = "home"
+            stage = Stage.IDLE
+            voice.stopListening()
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressedAt <= 2000L) {
+            finish()
+            return
+        }
+        lastBackPressedAt = now
+        Toast.makeText(this, "한 번 더 누르면 앱이 종료됩니다", Toast.LENGTH_SHORT).show()
+    }
+
+    /** 열려 있는 확인창·입력창을 하나 닫습니다. 닫을 것이 없으면 false. */
+    private fun closeTopWindow(): Boolean {
+        return when {
+            ui.ocrConfirm != null -> { ui.ocrConfirm = null; true }
+            ui.medicationForm != null -> { dismissMedicationForm(); true }
+            ui.medicationConfirm != null -> { dismissMedicationConfirm(); true }
+            ui.medicationReminder != null -> { ui.medicationReminder = null; true }
+            ui.scheduleForm != null -> { ui.scheduleForm = null; true }
+            ui.petForm != null -> { ui.petForm = null; true }
+            ui.fundForm != null -> { ui.fundForm = null; true }
+            ui.taxiDialogOpen -> { ui.taxiDialogOpen = false; true }
+            ui.familyChatDialogOpen -> { ui.familyChatDialogOpen = false; true }
+            ui.widgetGuideOpen -> { ui.widgetGuideOpen = false; true }
+            ui.mapAppDialogOpen -> { ui.mapAppDialogOpen = false; true }
+            ui.tagoKeyDialogOpen -> { ui.tagoKeyDialogOpen = false; true }
+            ui.guardianDialogBenefit != null -> { ui.guardianDialogBenefit = null; true }
+            ui.overlayDialogOpen -> { dismissOverlayDialog(); true }
+            else -> false
+        }
+    }
+
+    // =================================================== v0.8.0 최근·자주 가는 곳
+
+    private fun saveRecentPlace(destination: String) {
+        store.addRecentPlace(destination)
+        ui.recentPlaces = store.recentPlaces()
+    }
+
+    /** 최근 다녀온 곳 목록의 [⭐ 등록] */
+    fun addFavoritePlace(name: String) {
+        store.addFavoritePlace(name)
+        ui.favoritePlaces = store.favoritePlaces()
+        announce("${name}${objectParticle(name)} 자주 가는 곳에 올렸어요.")
+    }
+
+    fun removeFavoritePlace(name: String) {
+        store.removeFavoritePlace(name)
+        ui.favoritePlaces = store.favoritePlaces()
+        announce("${name}${objectParticle(name)} 자주 가는 곳에서 지웠어요.")
+    }
+
+    fun removeRecentPlace(name: String) {
+        store.removeRecentPlace(name)
+        ui.recentPlaces = store.recentPlaces()
+        announce("최근 다녀온 곳에서 ${name}${objectParticle(name)} 지웠어요.")
+    }
+
+    fun updatePlaceInput(value: String) {
+        ui.placeInput = value
+    }
+
+    /** 자주 가는 곳을 화면에서 직접 입력해 즐겨찾기에 올립니다. */
+    fun addFavoriteFromInput() {
+        val name = ui.placeInput.trim()
+        if (name.isEmpty()) {
+            announce("자주 가는 곳 이름을 입력해 주세요.")
+            return
+        }
+        store.addFavoritePlace(name)
+        ui.placeInput = ""
+        refreshSavedData()
+        announce("${name}${objectParticle(name)} 자주 가는 곳에 올렸어요.")
+    }
+
+    // =========================================================== v0.8.0 가족 단톡방
+
+    /** "💬 가족 단톡방 연결" — 링크가 있으면 바로 열고, 없으면 설정 창을 엽니다. */
+    fun openFamilyChat() {
+        val url = store.familyChatUrl()
+        if (url != null && launchUri(url)) {
+            ui.notice = "가족 단톡방을 열었어요."
+            return
+        }
+        if (url != null) ui.notice = "저장된 링크를 열지 못했어요. 링크를 다시 확인해 주세요."
+        ui.familyChatDraft = url.orEmpty()
+        ui.familyChatDialogOpen = true
+        speakOnly("가족 오픈체팅방 링크를 넣어 두시면 다음부터는 한 번에 열 수 있어요.")
+    }
+
+    fun updateFamilyChatDraft(value: String) {
+        ui.familyChatDraft = value
+    }
+
+    fun saveFamilyChatUrl() {
+        val url = ui.familyChatDraft.trim()
+        store.saveFamilyChatUrl(url)
+        ui.familyChatUrl = store.familyChatUrl().orEmpty()
+        ui.familyChatDialogOpen = false
+        announce(
+            if (url.isEmpty()) "가족 단톡방 링크를 지웠어요."
+            else "가족 단톡방 링크를 저장했어요."
+        )
+    }
+
+    /** 오늘 안부·건강 상태를 한통에 담아 가족에게 보냅니다. */
+    private fun familyNewsText(): String {
+        val name = ui.userProfile?.name ?: "어르신"
+        val lines = mutableListOf<String>()
+        lines.add("안녕하세요, ${name}입니다.")
+        lines.add("오늘도 잘 지내고 있어요.")
+        if (ui.medications.isNotEmpty()) {
+            lines.add("복용약: " + ui.medications.joinToString(", ") { "${it.name}(하루 ${it.doses()}번)" })
+        }
+        if (ui.reminders.isNotEmpty()) {
+            lines.add("곳 떨어지는 약: " + ui.reminders.joinToString(", ") { "${it.name} ${it.daysLeftText()}" })
+        }
+        ui.vitals.firstOrNull()?.let { vital ->
+            lines.add("최근 혈압: ${vital.bloodPressureText()} · 맥박 ${vital.pulse}회 (${VitalRules.verdictText(vital.isAbnormal)})")
+        }
+        if (ui.notReceivedCount > 0) {
+            lines.add("아직 안 받은 혜택이 ${ui.notReceivedCount}건 있어요.")
+        }
+        ui.petAppointments.firstOrNull { it.date >= LocalDate.now() }?.let { appointment ->
+            lines.add("반려동물 병원 일정: ${appointment.petName} ${appointment.whenText()} ${appointment.clinicName}")
+        }
+        ui.schedules.firstOrNull { it.date >= LocalDate.now() }?.let { schedule ->
+            lines.add("다음 일정: ${schedule.title} ${schedule.whenText()}")
+        }
+        lines.add("")
+        lines.add("— 길안내 앱에서 보냈어요")
+        return lines.joinToString("\n")
+    }
+
+    /** 카카오톡으로 오늘 소식 보내기 (없으면 일반 공유창) */
+    fun sendFamilyNews() {
+        val text = familyNewsText()
+        val kakao = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+            setPackage("com.kakao.talk")
+        }
+        if (isAppInstalled("com.kakao.talk") && runCatching { startActivity(kakao) }.isSuccess) {
+            ui.familyChatDialogOpen = false
+            ui.notice = "카카오톡에서 보낼 곳을 골라 주세요."
+            return
+        }
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        val chooser = Intent.createChooser(share, "가족에게 오늘 소식 보내기")
+        if (runCatching { startActivity(chooser) }.isSuccess) {
+            ui.familyChatDialogOpen = false
+            ui.notice = "보낼 앱을 골라 주세요."
+        } else {
+            announce("공유 창을 열지 못했어요.")
+        }
+    }
+
+    // ============================================================= v0.8.0 택시 부르기
+
+    private fun isAppInstalled(packageName: String): Boolean =
+        runCatching { packageManager.getPackageInfo(packageName, 0) }.isSuccess
+
+    /** "🚕 택시 부르기" · 음성 "택시 불러줘" */
+    fun openTaxiDialog(destination: String? = null) {
+        ui.taxiDestination = destination?.trim().orEmpty().ifBlank { ui.destination.trim() }
+        ui.taxiApps = taxiAppPackages.filter { isAppInstalled(it.second) }.map { it.first }
+        ui.taxiDialogOpen = true
+        val installed = ui.taxiApps.joinToString(", ")
+        speakOnly(
+            if (installed.isBlank()) "택시를 부르실 수 있어요. 화면에서 콜택시 전화를 눌러 주세요."
+            else "택시를 부르실 수 있어요. 화면에서 ${installed} 앱이나 콜택시 전화를 눌러 주세요."
+        )
+    }
+
+    /** 고른 택시 앱을 실행합니다. 목적지를 함께 넘길 수 있는 앱은 넘겨 줍니다. */
+    fun launchTaxiApp(appName: String) {
+        val packageName = taxiAppPackages.firstOrNull { it.first == appName }?.second
+            ?: return
+        val destination = ui.taxiDestination.trim()
+        // 우버는 목적지를 미리 넣어 열 수 있습니다.
+        if (packageName == "com.ubercab" && destination.isNotBlank()) {
+            val deepLink = "uber://?action=setPickup&dropoff[nickname]=" + Uri.encode(destination)
+            if (launchUri(deepLink)) {
+                ui.taxiDialogOpen = false
+                return
+            }
+        }
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+        if (launch != null && runCatching { startActivity(launch) }.isSuccess) {
+            ui.taxiDialogOpen = false
+            ui.notice = "${appName} 앱을 열었어요. 목적지를 넣고 불러 주세요."
+            if (destination.isNotBlank()) ui.notice = "${appName} 앱에서 목적지에 '$destination' 을 넣어 주세요."
+            return
+        }
+        announce("${appName} 앱을 열지 못했어요. 콜택시 전화를 눌러 주세요.")
+    }
+
+    /** 콜택시 전화 걸기 (전화 앱의 다이얼로 넘깁니다) */
+    fun callTaxi(number: String) {
+        ui.taxiDialogOpen = false
+        dial(number)
+    }
+
+    // ===================================================== v0.8.0 위젯·측면 버튼 안내
+
+    fun openWidgetGuide() {
+        ui.widgetGuideOpen = true
+        speakOnly("바탕화면에 큰 길안내 버튼을 놓는 방법과 측면 버튼 설정을 화면에서 확인해 주세요.")
+    }
+
+    /** 폰 설정 화면을 엽니다. (위젯·측면 버튼 설정으로 직접 들어가실 수 있게) */
+    fun openPhoneSettings() {
+        val opened = runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }.isSuccess
+        if (!opened) announce("설정 화면을 열지 못했어요. 홈 화면을 길게 눌러 위젯을 추가해 주세요.")
+    }
+
+    // ================================================ v0.8.0 처방전·약 봉투 사진
+
+    private fun prescriptionPhotoDir(): File = File(cacheDir, "photos").apply { mkdirs() }
+
+    /** 카메라로 찍기 */
+    fun startPrescriptionCamera() {
+        val file = File(prescriptionPhotoDir(), "prescription-${System.currentTimeMillis()}.jpg")
+        val uri = runCatching {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+        }.getOrNull()
+        if (uri == null) {
+            announce("사진을 준비하지 못했어요. 앨범에서 사진을 골라 주세요.")
+            return
+        }
+        prescriptionPhotoFile = file
+        prescriptionPhotoUri = uri
+        // 카메라 앱이 우리 임시 파일에 사진을 쓸 수 있도록 미리 허락합니다.
+        grantCameraWritePermission(uri)
+        val opened = runCatching { prescriptionCameraLauncher.launch(uri) }.isSuccess
+        if (!opened) {
+            deletePrescriptionPhoto()
+            announce("카메라 앱을 열지 못했어요. 앨범에서 사진을 골라 주세요.")
+        }
+    }
+
+    /** 앨범에서 고르기 */
+    fun startPrescriptionGallery() {
+        val opened = runCatching { prescriptionGalleryLauncher.launch("image/*") }.isSuccess
+        if (!opened) announce("앨범을 열지 못했어요.")
+    }
+
+    /**
+     * 기기에 있는 카메라 앱들이 우리 임시 사진 파일에 쓸 수 있게 권한을 미리 넘깁니다.
+     * (ActivityResultContracts.TakePicture 는 권한 플래그를 붙여 주지 않습니다)
+     */
+    private fun grantCameraWritePermission(uri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val cameraIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+        runCatching {
+            packageManager.queryIntentActivities(cameraIntent, 0).forEach { info ->
+                runCatching { grantUriPermission(info.activityInfo.packageName, uri, flags) }
+            }
+        }
+    }
+
+    private fun deletePrescriptionPhoto() {
+        val uri = prescriptionPhotoUri
+        if (uri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { revokeUriPermission(uri, flags) }
+        }
+        prescriptionPhotoUri = null
+        runCatching { prescriptionPhotoFile?.delete() }
+        prescriptionPhotoFile = null
+    }
+
+    /** 사진에서 글자를 읽어 확인 목록을 띄웁니다. */
+    private fun readPrescriptionPhoto(uri: Uri) {
+        ui.ocrReading = true
+        ui.notice = "사진에서 약 이름을 찾고 있어요."
+        speakOnly("사진에서 약 이름을 찾고 있어요. 잠시만 기다려 주세요.")
+        PrescriptionReader.recognize(this, uri) { text, message ->
+            ui.ocrReading = false
+            deletePrescriptionPhoto()
+            if (text == null) {
+                ui.ocrConfirm = PrescriptionOcrUi(nothingFound = true, notice = message)
+                speakOnly("$message 화면에 직접 적어 넣으실 수 있어요.")
+                return@recognize
+            }
+            val parsed = PrescriptionOcr.parse(text)
+            ui.ocrConfirm = PrescriptionOcrUi(
+                rawText = text,
+                items = parsed,
+                nothingFound = parsed.isEmpty(),
+                notice = if (parsed.isEmpty()) {
+                    "사진에서 약 이름을 찾지 못했어요. 아래 인식한 글자를 보며 직접 적어 주세요."
+                } else {
+                    "${parsed.size}건을 찾았어요. 맞는 것만 골라 주세요."
+                }
+            )
+            if (parsed.isNotEmpty()) {
+                speakOnly(
+                    "사진에서 ${parsed.size}건의 약을 찾았어요. 화면에서 확인하시고 선택한 약 모두 등록을 눌러 주세요."
+                )
+                enrichPrescriptionFromApi(parsed)
+            } else {
+                speakOnly("사진에서 약 이름을 찾지 못했어요. 화면에 나온 글자를 보며 직접 적어 주세요.")
+            }
+        }
+    }
+
+    /** 식약처에서 복용 방법(하루 몇 번·식전식후·시간대)을 받아 확인 목록을 채웁니다. */
+    private fun enrichPrescriptionFromApi(items: List<PrescriptionDrug>) {
+        if (items.isEmpty()) return
+        val key = store.tagoApiKey()
+        if (key.isBlank()) return
+        uiScope.launch {
+            for (item in items.take(6)) {
+                val result = withContext(Dispatchers.IO) { MedicationInfoApi.fetch(key, item.name) }
+                val drug = result.drug ?: continue
+                val current = ui.ocrConfirm ?: return@launch
+                val updated = current.items.map { found ->
+                    if (found.name != item.name || found.edited) {
+                        found
+                    } else {
+                        found.copy(
+                            dailyDoses = drug.dailyDoses ?: found.dailyDoses,
+                            mealTiming = drug.mealTiming ?: found.mealTiming,
+                            timeSlots = drug.timeSlots.ifEmpty { found.timeSlots },
+                            purpose = found.purpose.ifBlank { drug.purpose },
+                            fromApi = drug.dailyDoses != null || drug.mealTiming != null
+                        )
+                    }
+                }
+                ui.ocrConfirm = current.copy(items = updated)
+            }
+        }
+    }
+
+    fun updateOcrItem(index: Int, transform: (PrescriptionDrug) -> PrescriptionDrug) {
+        val confirm = ui.ocrConfirm ?: return
+        val items = confirm.items.toMutableList()
+        val item = items.getOrNull(index) ?: return
+        items[index] = transform(item).copy(edited = true)
+        ui.ocrConfirm = confirm.copy(items = items)
+    }
+
+    fun toggleOcrItem(index: Int) {
+        updateOcrItem(index) { it.copy(selected = !it.selected) }
+    }
+
+    fun addOcrItem() {
+        val confirm = ui.ocrConfirm ?: return
+        ui.ocrConfirm = confirm.copy(items = confirm.items + PrescriptionDrug(name = "", selected = true))
+    }
+
+    fun removeOcrItem(index: Int) {
+        val confirm = ui.ocrConfirm ?: return
+        val items = confirm.items.toMutableList()
+        if (index in items.indices) items.removeAt(index)
+        ui.ocrConfirm = confirm.copy(items = items)
+    }
+
+    /** [선택한 약 모두 등록] — 저장 + 복용 알림까지 한 번에 */
+    fun registerPrescriptionItems() {
+        val confirm = ui.ocrConfirm ?: return
+        val chosen = confirm.items.filter { it.selected && it.name.isNotBlank() }
+        if (chosen.isEmpty()) {
+            announce("등록할 약을 하나 이상 골라 주세요.")
+            return
+        }
+        for (item in chosen) {
+            val medication = Medication(
+                name = item.name.trim(),
+                prescribedDate = LocalDate.now(),
+                daysSupply = item.daysSupply.coerceIn(1, 365),
+                purpose = item.purpose.trim(),
+                dailyDoses = item.dailyDoses.coerceIn(1, 3),
+                alarmEnabled = true,
+                mealTiming = item.mealTiming,
+                timeSlots = item.timeSlots.ifEmpty { defaultTimeSlotsFor(item.dailyDoses) }
+            )
+            store.saveMedication(medication)
+            MedicationAlarmScheduler.schedule(this, medication)
+        }
+        ensureNotificationPermission(quiet = false)
+        refreshSavedData()
+        ui.ocrConfirm = null
+        ui.page = "health"
+        val first = chosen.first()
+        speakOnly(
+            "${chosen.size}건의 약을 등록했어요. ${first.name}은 하루 ${first.dailyDoses}번, " +
+                "${first.timeSlots.joinToString("·")} ${first.mealTiming}, ${first.daysSupply}일치로 알려 드릴게요."
+        )
+    }
+
+    // ============================================================= v0.8.0 일정·반려동물·공금
+
+    fun openScheduleForm() {
+        ui.scheduleForm = ScheduleFormUi()
+    }
+
+    fun updateScheduleForm(update: (ScheduleFormUi) -> ScheduleFormUi) {
+        ui.scheduleForm = ui.scheduleForm?.let(update)
+    }
+
+    fun saveScheduleFromForm() {
+        val form = ui.scheduleForm ?: return
+        val title = form.title.trim()
+        if (title.isEmpty()) {
+            ui.scheduleForm = form.copy(error = "일정 이름을 입력해 주세요.")
+            return
+        }
+        val date = VoiceCommandParser.parseDate(form.date) ?: LocalDate.now()
+        store.saveSchedule(
+            SavedSchedule(
+                id = "s-${System.currentTimeMillis()}",
+                title = title,
+                date = date,
+                time = form.time.trim(),
+                place = form.place.trim()
+            )
+        )
+        ui.scheduleForm = null
+        refreshSavedData()
+        announce("${title} 일정을 저장했어요. ${spokenDate(date)}${" "}${form.time.trim()}입니다.")
+    }
+
+    fun deleteSchedule(id: String) {
+        val title = store.schedules().firstOrNull { it.id == id }?.title.orEmpty()
+        store.removeSchedule(id)
+        refreshSavedData()
+        announce(if (title.isBlank()) "일정을 지웠어요." else "${title} 일정을 지웠어요.")
+    }
+
+    fun openPetForm() {
+        ui.petForm = PetFormUi()
+    }
+
+    fun updatePetForm(update: (PetFormUi) -> PetFormUi) {
+        ui.petForm = ui.petForm?.let(update)
+    }
+
+    fun savePetAppointmentFromForm() {
+        val form = ui.petForm ?: return
+        val clinic = form.clinicName.trim()
+        if (clinic.isEmpty()) {
+            ui.petForm = form.copy(error = "동물병원 이름을 입력해 주세요.")
+            return
+        }
+        val date = VoiceCommandParser.parseDate(form.date) ?: LocalDate.now()
+        val pet = form.petName.trim().ifBlank { "반려동물" }
+        store.savePetAppointment(
+            PetVetAppointment(
+                id = "p-${System.currentTimeMillis()}",
+                petName = pet,
+                clinicName = clinic,
+                date = date,
+                time = form.time.trim(),
+                memo = form.memo.trim()
+            )
+        )
+        ui.petForm = null
+        refreshSavedData()
+        announce("${pet}의 ${clinic} 병원 일정을 저장했어요.")
+    }
+
+    fun deletePetAppointment(id: String) {
+        store.removePetAppointment(id)
+        refreshSavedData()
+        announce("반려동물 병원 일정을 지웠어요.")
+    }
+
+    /** [동물병원 길안내] — 바로 대중교통 길안내를 엽니다. */
+    fun routeToPetClinic(appointment: PetVetAppointment) {
+        showRoute(appointment.clinicName, TravelMode.TRANSIT)
+    }
+
+    fun openFundForm() {
+        ui.fundForm = FundFormUi()
+    }
+
+    fun updateFundForm(update: (FundFormUi) -> FundFormUi) {
+        ui.fundForm = ui.fundForm?.let(update)
+    }
+
+    fun saveFundFromForm() {
+        val form = ui.fundForm ?: return
+        val title = form.title.trim()
+        val amount = form.amount.filter { it.isDigit() }.toLongOrNull() ?: 0L
+        if (title.isEmpty()) {
+            ui.fundForm = form.copy(error = "내역 이름을 입력해 주세요.")
+            return
+        }
+        if (amount <= 0) {
+            ui.fundForm = form.copy(error = "금액을 숫자로 입력해 주세요.")
+            return
+        }
+        val date = VoiceCommandParser.parseDate(form.date) ?: LocalDate.now()
+        store.saveFundEntry(
+            FundEntry(
+                id = "f-${System.currentTimeMillis()}",
+                title = title,
+                amount = if (form.deposit) amount else -amount,
+                date = date
+            )
+        )
+        ui.fundForm = null
+        refreshSavedData()
+        announce(if (form.deposit) "${wonText(amount)}원을 넣었어요." else "${wonText(amount)}원을 쓴 것으로 기록했어요.")
+    }
+
+    fun deleteFundEntry(id: String) {
+        store.removeFundEntry(id)
+        refreshSavedData()
+        announce("공금 내역을 지웠어요.")
+    }
+
     // ---------------------------------------------------------------- 메뉴/화면
 
     fun openPage(page: String, label: String) {
         stage = Stage.IDLE
-        ui.page = page
+        showPage(page)
         when (page) {
             "navigation" -> {
                 stage = Stage.DESTINATION
@@ -1640,13 +2462,13 @@ class MainActivity : ComponentActivity() {
 
     fun openSignup() {
         ui.signupError = ""
-        ui.page = "signup"
+        showPage("signup")
         speakOnly("회원가입 화면을 열었습니다. 이름, 생년월일, 연락처, 아이디, 비밀번호를 넣어 주세요.")
     }
 
     fun openLogin() {
         ui.loginError = ""
-        ui.page = "login"
+        showPage("login")
         speakOnly("로그인 화면을 열었습니다. 아이디와 비밀번호를 넣어 주세요.")
     }
 
@@ -1655,7 +2477,7 @@ class MainActivity : ComponentActivity() {
             openLogin()
             return
         }
-        ui.page = "profile"
+        showPage("profile")
         speakOnly("내 정보 화면을 열었습니다.")
     }
 
@@ -1685,7 +2507,7 @@ class MainActivity : ComponentActivity() {
         )
         ui.editError = ""
         stage = Stage.IDLE
-        ui.page = "profile_edit"
+        showPage("profile_edit")
         if (speak) {
             speakOnly(
                 if (fromSignup) {
@@ -1893,6 +2715,7 @@ class MainActivity : ComponentActivity() {
                 ui.loginError = ""
                 refreshSavedData()
                 ui.page = "home"
+                ui.pageHistory = emptyList()
                 ui.notice = "${profile.name}님, 안녕하세요."
                 speakOnly("${profile.name}님, 안녕하세요. 반갑습니다.")
             }
@@ -1904,6 +2727,7 @@ class MainActivity : ComponentActivity() {
         store.logout()
         refreshSavedData()
         ui.page = "home"
+        ui.pageHistory = emptyList()
         ui.notice = "로그아웃했습니다."
         speakOnly(if (name.isBlank()) "로그아웃했습니다." else "${name}님, 로그아웃했습니다. 다음에 또 뵙겠습니다.")
     }
@@ -2312,6 +3136,9 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
+    // 안드로이드 뒤로가기 버튼: 앱을 끄지 않고 전 단계로 돌아갑니다. (v0.8.0)
+    BackHandler { activity.handleBackPressed() }
+
     MaterialTheme(
         colorScheme = lightColorScheme(
             primary = Green,
@@ -2339,6 +3166,12 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onVoice = { activity.startVoiceSession() },
                     onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "병원", TravelMode.TRANSIT) },
                     onRegisterHospital = activity::startHospitalRegistration,
+                    onAddFavorite = activity::addFavoritePlace,
+                    onRemoveFavorite = activity::removeFavoritePlace,
+                    onRemoveRecent = activity::removeRecentPlace,
+                    onPlaceInputChange = activity::updatePlaceInput,
+                    onAddFavoriteFromInput = activity::addFavoriteFromInput,
+                    onTaxi = { activity.openTaxiDialog(null) },
                     onBack = activity::goHome
                 )
                 "schedule" -> ScheduleScreen(
@@ -2346,9 +3179,20 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "순천향대 부천병원", TravelMode.TRANSIT) },
                     onRegisterHospital = activity::startHospitalRegistration,
                     onAnnounce = activity::announce,
+                    onAddSchedule = activity::openScheduleForm,
+                    onDeleteSchedule = activity::deleteSchedule,
+                    onAddPet = activity::openPetForm,
+                    onDeletePet = activity::deletePetAppointment,
+                    onPetRoute = activity::routeToPetClinic,
                     onBack = activity::goHome
                 )
-                "fund" -> FundScreen(onAnnounce = activity::announce, onBack = activity::goHome)
+                "fund" -> FundScreen(
+                    ui = ui,
+                    onAddEntry = activity::openFundForm,
+                    onDeleteEntry = activity::deleteFundEntry,
+                    onAnnounce = activity::announce,
+                    onBack = activity::goHome
+                )
                 "health" -> HealthScreen(
                     ui = ui,
                     onRegisterMedication = activity::startMedicationRegistration,
@@ -2361,6 +3205,9 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onTestVital = activity::testVital,
                     onNotifyFamily = activity::notifyFamilyOfVital,
                     onOpenGuardian = { ui.page = "signup" },
+                    onPrescriptionCamera = activity::startPrescriptionCamera,
+                    onPrescriptionGallery = activity::startPrescriptionGallery,
+                    onOcrReading = { ui.ocrReading },
                     onBack = activity::goHome
                 )
                 "benefits" -> BenefitsScreen(
@@ -2408,6 +3255,7 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onOpenSignup = activity::openSignup,
                     onOpenLogin = activity::openLogin,
                     onLogout = activity::logout,
+                    onOpenWidgetGuide = activity::openWidgetGuide,
                     onBack = activity::goHome
                 )
                 "profile_edit" -> ProfileEditScreen(
@@ -2426,6 +3274,8 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onEditMedication = activity::editMedication,
                     onDeleteMedication = activity::deleteMedication,
                     onToggleMedicationAlarm = activity::toggleMedicationAlarm,
+                    onPrescriptionCamera = activity::startPrescriptionCamera,
+                    onPrescriptionGallery = activity::startPrescriptionGallery,
                     onSave = activity::saveProfileEdit,
                     onBack = activity::goHome
                 )
@@ -2441,7 +3291,13 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onProfileEdit = { activity.openProfileEdit() },
                     onLogout = activity::logout,
                     onFamilyLinkToggle = activity::toggleFamilyVitalsLink,
-                    onChangeMapApp = activity::openMapAppPicker
+                    onChangeMapApp = activity::openMapAppPicker,
+                    onTaxi = { activity.openTaxiDialog(null) },
+                    onFamilyChat = activity::openFamilyChat,
+                    onWidgetGuide = activity::openWidgetGuide,
+                    onPrescriptionCamera = activity::startPrescriptionCamera,
+                    onPrescriptionGallery = activity::startPrescriptionGallery,
+                    onOcrReading = { ui.ocrReading }
                 )
             }
 
@@ -2486,6 +3342,8 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onNameChange = activity::updateMedicationConfirmName,
                     onPurposeChange = activity::updateMedicationConfirmPurpose,
                     onDailyDosesChange = activity::updateMedicationConfirmDoses,
+                    onMealTimingChange = activity::updateMedicationConfirmMealTiming,
+                    onSlotToggle = activity::toggleMedicationConfirmSlot,
                     onStartEdit = activity::startEditingMedicationConfirm,
                     onApplyEdit = activity::applyMedicationConfirmEdit,
                     onConfirm = activity::confirmMedicationDraft,
@@ -2509,6 +3367,75 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 MedicationReminderDialog(
                     reminder = reminder,
                     onDismiss = activity::dismissMedicationReminder
+                )
+            }
+
+            // ============================================ v0.8.0 새 확인창들
+            ui.ocrConfirm?.let { confirm ->
+                PrescriptionOcrDialog(
+                    confirm = confirm,
+                    onToggleItem = activity::toggleOcrItem,
+                    onUpdateItem = activity::updateOcrItem,
+                    onAddItem = activity::addOcrItem,
+                    onRemoveItem = activity::removeOcrItem,
+                    onRegister = activity::registerPrescriptionItems,
+                    onDismiss = { ui.ocrConfirm = null }
+                )
+            }
+
+            ui.scheduleForm?.let { form ->
+                ScheduleFormDialog(
+                    form = form,
+                    onChange = activity::updateScheduleForm,
+                    onSave = activity::saveScheduleFromForm,
+                    onDismiss = { ui.scheduleForm = null }
+                )
+            }
+
+            ui.petForm?.let { form ->
+                PetFormDialog(
+                    form = form,
+                    onChange = activity::updatePetForm,
+                    onSave = activity::savePetAppointmentFromForm,
+                    onDismiss = { ui.petForm = null }
+                )
+            }
+
+            ui.fundForm?.let { form ->
+                FundFormDialog(
+                    form = form,
+                    onChange = activity::updateFundForm,
+                    onSave = activity::saveFundFromForm,
+                    onDismiss = { ui.fundForm = null }
+                )
+            }
+
+            if (ui.familyChatDialogOpen) {
+                FamilyChatDialog(
+                    draft = ui.familyChatDraft,
+                    savedUrl = ui.familyChatUrl,
+                    onDraftChange = activity::updateFamilyChatDraft,
+                    onSave = activity::saveFamilyChatUrl,
+                    onSendNews = activity::sendFamilyNews,
+                    onOpenLink = activity::openFamilyChat,
+                    onDismiss = { ui.familyChatDialogOpen = false }
+                )
+            }
+
+            if (ui.taxiDialogOpen) {
+                TaxiDialog(
+                    destination = ui.taxiDestination,
+                    installedApps = ui.taxiApps,
+                    onLaunchApp = activity::launchTaxiApp,
+                    onCall = activity::callTaxi,
+                    onDismiss = { ui.taxiDialogOpen = false }
+                )
+            }
+
+            if (ui.widgetGuideOpen) {
+                WidgetGuideDialog(
+                    onOpenSettings = activity::openPhoneSettings,
+                    onDismiss = { ui.widgetGuideOpen = false }
                 )
             }
         }
@@ -2583,7 +3510,13 @@ private fun HomeScreen(
     onProfileEdit: () -> Unit,
     onLogout: () -> Unit,
     onFamilyLinkToggle: (Boolean) -> Unit,
-    onChangeMapApp: () -> Unit
+    onChangeMapApp: () -> Unit,
+    onTaxi: () -> Unit,
+    onFamilyChat: () -> Unit,
+    onWidgetGuide: () -> Unit,
+    onPrescriptionCamera: () -> Unit,
+    onPrescriptionGallery: () -> Unit,
+    onOcrReading: () -> Boolean
 ) {
     Column(
         Modifier
@@ -2859,6 +3792,76 @@ private fun HomeScreen(
         }
         Spacer(Modifier.height(12.dp))
 
+        // ------------------------------------------- v0.8.0 한 번에 쓰는 기능
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("한 번에 쓰는 기능", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Spacer(Modifier.height(8.dp))
+
+                Button(onClick = onTaxi, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                    Icon(Icons.Default.LocalTaxi, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("🚕 택시 부르기", fontSize = 18.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedButton(onClick = onFamilyChat, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                    Icon(Icons.Default.Chat, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("💬 가족 단톡방 연결", fontSize = 18.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+
+                Text("📷 처방전·약 봉투 사진 등록", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text(
+                    "약 봉투를 찍으면 약 이름과 복용 방법을 찾아 알려 드려요. 사진은 기기 안에서만 읽어요.",
+                    fontSize = 13.sp,
+                    color = Color.Gray
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onPrescriptionCamera,
+                        enabled = !onOcrReading(),
+                        modifier = Modifier.weight(1f).height(54.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("사진 찍기", fontSize = 16.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onPrescriptionGallery,
+                        enabled = !onOcrReading(),
+                        modifier = Modifier.weight(1f).height(54.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Text("앨범에서 고르기", fontSize = 16.sp)
+                    }
+                }
+                if (onOcrReading()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Green)
+                        Spacer(Modifier.width(8.dp))
+                        Text("사진에서 글자를 읽고 있어요…", fontSize = 14.sp, color = Green)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+
+                OutlinedButton(onClick = onWidgetGuide, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                    Icon(Icons.Default.Widgets, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("📱 위젯 추가 & 측면 버튼 두 번 누르기 설정 안내", fontSize = 16.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
         // 상시 음성 호출 스위치
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -2988,6 +3991,12 @@ private fun NavigationScreen(
     onVoice: () -> Unit,
     onHospitalRoute: () -> Unit,
     onRegisterHospital: () -> Unit,
+    onAddFavorite: (String) -> Unit,
+    onRemoveFavorite: (String) -> Unit,
+    onRemoveRecent: (String) -> Unit,
+    onPlaceInputChange: (String) -> Unit,
+    onAddFavoriteFromInput: () -> Unit,
+    onTaxi: () -> Unit,
     onBack: () -> Unit
 ) {
     var destinationInput by remember { mutableStateOf("") }
@@ -3067,19 +4076,102 @@ private fun NavigationScreen(
         }
         Spacer(Modifier.height(16.dp))
 
-        Text("자주 가는 곳", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Spacer(Modifier.height(8.dp))
-        quickPlaces.forEach { place ->
-            OutlinedButton(
-                onClick = { onPick(place, TravelMode.TRANSIT) },
-                modifier = Modifier.fillMaxWidth().height(58.dp),
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
-                Text("$place · 대중교통", fontSize = 17.sp)
+        // ------------------------------------- v0.8.0 자주 가는 곳(즐겨찾기)
+        Text("⭐ 자주 가는 곳", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(6.dp))
+        if (ui.favoritePlaces.isEmpty()) {
+            Text(
+                "아직 등록한 곳이 없어요. 최근 다녀온 곳 옆의 ⭐ 등록을 누르면 여기에 모여요.",
+                fontSize = 14.sp,
+                color = Color.Gray
+            )
+        } else {
+            ui.favoritePlaces.forEach { place ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = { onPick(place, TravelMode.TRANSIT) },
+                        modifier = Modifier.weight(1f).height(56.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp)
+                    ) {
+                        Icon(Icons.Default.Star, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("$place · 대중교통", fontSize = 17.sp)
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    TextButton(onClick = { onRemoveFavorite(place) }) {
+                        Text("삭제", fontSize = 14.sp, color = Red)
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
-            Spacer(Modifier.height(8.dp))
+        }
+
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = ui.placeInput,
+            onValueChange = onPlaceInputChange,
+            label = { Text("자주 가는 곳 이름 직접 입력") },
+            placeholder = { Text("예: 부천역, 순천향대 부천병원") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(6.dp))
+        OutlinedButton(
+            onClick = onAddFavoriteFromInput,
+            enabled = ui.placeInput.isNotBlank(),
+            modifier = Modifier.fillMaxWidth().height(52.dp)
+        ) {
+            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("⭐ 자주 가는 곳에 올리기", fontSize = 16.sp)
+        }
+
+        Spacer(Modifier.height(18.dp))
+        // ------------------------------------- v0.8.0 최근 다녀온 곳
+        Text("🕘 최근 다녀온 곳", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text(
+            if (ui.recentPlaces.isEmpty()) "길안내를 하면 여기에 자동으로 쌓입니다"
+            else "최근에 간 곳이 위에 있어요 (최대 10곳)",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
+        Spacer(Modifier.height(6.dp))
+        ui.recentPlaces.forEach { place ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = { onPick(place, TravelMode.TRANSIT) },
+                    modifier = Modifier.weight(1f).height(54.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp)
+                ) {
+                    Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(place, fontSize = 17.sp)
+                }
+                Spacer(Modifier.width(6.dp))
+                val alreadyFavorite = ui.favoritePlaces.any { it == place }
+                OutlinedButton(
+                    onClick = { onAddFavorite(place) },
+                    enabled = !alreadyFavorite,
+                    shape = RoundedCornerShape(14.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp),
+                    modifier = Modifier.height(54.dp)
+                ) {
+                    Text(if (alreadyFavorite) "⭐ 등록됨" else "⭐ 등록", fontSize = 14.sp)
+                }
+                TextButton(onClick = { onRemoveRecent(place) }) {
+                    Icon(Icons.Default.Delete, contentDescription = "지우기", modifier = Modifier.size(18.dp), tint = Color.Gray)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+
+        Spacer(Modifier.height(10.dp))
+        Button(onClick = onTaxi, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Icon(Icons.Default.LocalTaxi, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("🚕 택시 부르기", fontSize = 18.sp)
         }
     }
 }
@@ -3545,6 +4637,11 @@ private fun ScheduleScreen(
     onHospitalRoute: () -> Unit,
     onRegisterHospital: () -> Unit,
     onAnnounce: (String) -> Unit,
+    onAddSchedule: () -> Unit,
+    onDeleteSchedule: (String) -> Unit,
+    onAddPet: () -> Unit,
+    onDeletePet: (String) -> Unit,
+    onPetRoute: (PetVetAppointment) -> Unit,
     onBack: () -> Unit
 ) {
     ScreenColumn(title = "일정·병원", onBack = onBack) {
@@ -3571,33 +4668,118 @@ private fun ScheduleScreen(
         }
         Spacer(Modifier.height(16.dp))
 
-        Text("다가오는 일정", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Spacer(Modifier.height(8.dp))
-        scheduleItems.forEach { item ->
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)
-            ) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text(item.title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-                    Text(item.place, fontSize = 15.sp, color = Color.DarkGray)
-                    Text(item.time, fontSize = 15.sp, color = Green)
+        // ------------------------------------------------ 사용자가 넣은 일정 (v0.8.0)
+        Text("📅 다가오는 일정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("직접 넣고 지울 수 있어요", fontSize = 13.sp, color = Color.Gray)
+        Spacer(Modifier.height(6.dp))
+        if (ui.schedules.isEmpty()) {
+            Text("아직 넣은 일정이 없어요.", fontSize = 16.sp, color = Color.Gray)
+        } else {
+            ui.schedules.forEach { item ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(item.title, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink, modifier = Modifier.weight(1f))
+                            Text(item.dDayText(), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Green)
+                        }
+                        if (item.place.isNotBlank()) Text(item.place, fontSize = 15.sp, color = Color.DarkGray)
+                        Text(item.whenText(), fontSize = 15.sp, color = Green)
+                        TextButton(onClick = { onDeleteSchedule(item.id) }, contentPadding = PaddingValues(0.dp)) {
+                            Text("삭제", fontSize = 14.sp, color = Red)
+                        }
+                    }
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(
-            onClick = { onAnnounce("일정 추가는 다음 단계에서 연결됩니다. 병원 가는 길은 지금 바로 안내해 드려요.") },
-            modifier = Modifier.fillMaxWidth().height(56.dp)
-        ) {
+        Spacer(Modifier.height(4.dp))
+        OutlinedButton(onClick = onAddSchedule, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
             Text("일정 추가하기", fontSize = 17.sp)
         }
+
+        Spacer(Modifier.height(20.dp))
+
+        // ------------------------------------------------ 반려동물 병원 일정 (v0.8.0)
+        Text("🐾 반려동물 병원 일정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("아이 이름·동물병원·진료 날짜를 넣어 두면 잊지 않게 볼 수 있어요", fontSize = 13.sp, color = Color.Gray)
+        Spacer(Modifier.height(6.dp))
+        if (ui.petAppointments.isEmpty()) {
+            Text("아직 넣은 반려동물 일정이 없어요.", fontSize = 16.sp, color = Color.Gray)
+        } else {
+            ui.petAppointments.forEach { appointment ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Pale)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Pets, contentDescription = null, tint = Green, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "${appointment.petName} · ${appointment.clinicName}",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Ink,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(appointment.dDayText(), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Green)
+                        }
+                        Text(appointment.whenText(), fontSize = 15.sp, color = Green)
+                        if (appointment.memo.isNotBlank()) {
+                            Text(appointment.memo, fontSize = 14.sp, color = Color.DarkGray)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onPetRoute(appointment) },
+                                modifier = Modifier.weight(1f).height(50.dp),
+                                contentPadding = PaddingValues(horizontal = 6.dp)
+                            ) {
+                                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("동물병원 길안내", fontSize = 15.sp)
+                            }
+                            OutlinedButton(
+                                onClick = { onDeletePet(appointment.id) },
+                                modifier = Modifier.height(50.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp)
+                            ) {
+                                Text("삭제", fontSize = 14.sp, color = Red)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Button(onClick = onAddPet, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Icon(Icons.Default.Pets, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("🐾 반려동물 병원 일정 추가", fontSize = 17.sp)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "동물병원 길안내를 누르면 대중교통으로 가는 길을 바로 열어 드려요.",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
     }
 }
 
 @Composable
-private fun FundScreen(onAnnounce: (String) -> Unit, onBack: () -> Unit) {
+private fun FundScreen(
+    ui: GilannaeUiState,
+    onAddEntry: () -> Unit,
+    onDeleteEntry: (String) -> Unit,
+    onAnnounce: (String) -> Unit,
+    onBack: () -> Unit
+) {
     ScreenColumn(title = "가족 공금", onBack = onBack) {
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -3607,24 +4789,53 @@ private fun FundScreen(onAnnounce: (String) -> Unit, onBack: () -> Unit) {
             Column(Modifier.fillMaxWidth().padding(20.dp)) {
                 Text("가족 공금 잔액", fontSize = 17.sp, color = Ink)
                 Spacer(Modifier.height(4.dp))
-                Text("320,000원", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Green)
-                Text("이번 달 50,000원 입금", fontSize = 14.sp, color = Color.Gray)
+                Text("${wonText(ui.fundBalance)}원", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    if (ui.fundEntries.isEmpty()) "내역을 넣으면 잔액이 자동으로 계산돼요"
+                    else "넣은 돈과 쓴 돈을 더한 금액이에요",
+                    fontSize = 14.sp,
+                    color = Color.Gray
+                )
             }
         }
         Spacer(Modifier.height(16.dp))
         Text("최근 내역", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
         Spacer(Modifier.height(8.dp))
-        fundItems.forEach { (title, detail) ->
-            Card(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = Color.White)
-            ) {
-                Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                    Text(title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-                    Text(detail, fontSize = 14.sp, color = Color.DarkGray)
+        if (ui.fundEntries.isEmpty()) {
+            Text("아직 내역이 없어요. 아래 버튼으로 넣어 주세요.", fontSize = 15.sp, color = Color.Gray)
+        } else {
+            ui.fundEntries.forEach { entry ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(entry.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Text(entry.dateText(), fontSize = 14.sp, color = Color.DarkGray)
+                        }
+                        Text(
+                            entry.amountText(),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (entry.amount >= 0) Green else Red
+                        )
+                        TextButton(onClick = { onDeleteEntry(entry.id) }) {
+                            Text("삭제", fontSize = 13.sp, color = Color.Gray)
+                        }
+                    }
                 }
             }
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = onAddEntry, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Icon(Icons.Default.Add, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("공금 내역 추가하기", fontSize = 17.sp)
         }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(
@@ -3649,6 +4860,9 @@ private fun HealthScreen(
     onTestVital: (Boolean) -> Unit,
     onNotifyFamily: (VitalRecord) -> Unit,
     onOpenGuardian: () -> Unit,
+    onPrescriptionCamera: () -> Unit,
+    onPrescriptionGallery: () -> Unit,
+    onOcrReading: () -> Boolean,
     onBack: () -> Unit
 ) {
     var morning by remember { mutableStateOf(true) }
@@ -3796,6 +5010,45 @@ private fun HealthScreen(
             color = Color.Gray
         )
         Spacer(Modifier.height(6.dp))
+
+        // ---------------------------------------- v0.8.0 처방전·약 봉투 사진 등록
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                Text("📷 처방전·약 봉투 사진 등록", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    "사진을 찍으면 약 이름과 하루 몇 번·식전식후를 찾아 알려 드려요. 사진은 기기 안에서만 읽습니다.",
+                    fontSize = 13.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = onPrescriptionCamera,
+                        enabled = !onOcrReading(),
+                        modifier = Modifier.weight(1f).height(52.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("사진 찍기", fontSize = 16.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onPrescriptionGallery,
+                        enabled = !onOcrReading(),
+                        modifier = Modifier.weight(1f).height(52.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        Text("앨범에서 고르기", fontSize = 16.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+
         if (ui.medications.isEmpty()) {
             Text("등록된 복용약이 없어요.", fontSize = 16.sp, color = Color.Gray)
         } else {
@@ -4394,6 +5647,7 @@ private fun ProfileScreen(
     onOpenSignup: () -> Unit,
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
+    onOpenWidgetGuide: () -> Unit,
     onBack: () -> Unit
 ) {
     ScreenColumn(title = "내 정보", onBack = onBack) {
@@ -4480,6 +5734,29 @@ private fun ProfileScreen(
                     fontSize = 14.sp,
                     color = Color.DarkGray
                 )
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+
+        // v0.8.0 위젯·측면 버튼 안내 (내 정보에서도 볼 수 있게)
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Pale)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("📱 위젯 추가 & 측면 버튼 설정", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    "홈 화면에 큰 길안내 버튼을 놓고, 전원(측면) 버튼을 두 번 누르면 바로 음성 안내가 시작되게 할 수 있어요.",
+                    fontSize = 14.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onOpenWidgetGuide, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                    Icon(Icons.Default.Widgets, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("설정 방법 보기", fontSize = 16.sp)
+                }
             }
         }
         Spacer(Modifier.height(14.dp))
@@ -4693,6 +5970,8 @@ private fun MedicationConfirmDialog(
     onNameChange: (String) -> Unit,
     onPurposeChange: (String) -> Unit,
     onDailyDosesChange: (Int) -> Unit,
+    onMealTimingChange: (String) -> Unit,
+    onSlotToggle: (String) -> Unit,
     onStartEdit: () -> Unit,
     onApplyEdit: () -> Unit,
     onConfirm: () -> Unit,
@@ -4736,8 +6015,30 @@ private fun MedicationConfirmDialog(
                             )
                         }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    Text("식전인가요, 식후인가요?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        Medication.MEAL_TIMINGS.forEach { timing ->
+                            ChoiceChip(
+                                selected = confirm.mealTiming == timing,
+                                label = timing,
+                                onClick = { onMealTimingChange(timing) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text("언제 드시나요?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        Medication.SLOT_ORDER.forEach { slot ->
+                            ChoiceChip(
+                                selected = confirm.timeSlots.contains(slot),
+                                label = slot,
+                                onClick = { onSlotToggle(slot) }
+                            )
+                        }
+                    }
                     Text(
-                        "복용 알림: ${MedicationAlarmScheduler.timesText(confirm.dailyDoses)}",
+                        "복용 알림: ${confirm.timeSlots.ifEmpty { defaultTimeSlotsFor(confirm.dailyDoses) }.joinToString(", ") { slot -> MedicationAlarmScheduler.timeText(MedicationAlarmScheduler.minutesForSlot(slot)) }}",
                         fontSize = 15.sp,
                         color = Green
                     )
@@ -4777,10 +6078,20 @@ private fun MedicationConfirmDialog(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "· 복용: 하루 ${confirm.dailyDoses}번 (${MedicationAlarmScheduler.timesText(confirm.dailyDoses)} 알림)",
+                        "· 복용: 하루 ${confirm.dailyDoses}번 · ${confirm.timeSlots.ifEmpty { defaultTimeSlotsFor(confirm.dailyDoses) }.joinToString("·")} · ${confirm.mealTiming}",
                         fontSize = 19.sp,
                         color = Ink
                     )
+                    Text(
+                        "· 알림: " + confirm.timeSlots.ifEmpty { defaultTimeSlotsFor(confirm.dailyDoses) }
+                            .joinToString(", ") { slot -> MedicationAlarmScheduler.timeText(MedicationAlarmScheduler.minutesForSlot(slot)) },
+                        fontSize = 17.sp,
+                        color = Green
+                    )
+                    if (confirm.doseHint.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(confirm.doseHint, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Green)
+                    }
                     Spacer(Modifier.height(10.dp))
                     Text(
                         "이대로 등록할까요? 다르면 아래 '이름·내용 고치기' 를 눌러 주세요.",
@@ -4928,15 +6239,69 @@ private fun MedicationFormDialog(
                         ChoiceChip(
                             selected = form.dailyDoses == n,
                             label = "하루 ${n}번",
-                            onClick = { onChange { it.copy(dailyDoses = n) } }
+                            onClick = {
+                                onChange {
+                                    it.copy(
+                                        dailyDoses = n,
+                                        timeSlots = if (it.slotsTouched) it.timeSlots else defaultTimeSlotsFor(n),
+                                        doseHint = ""
+                                    )
+                                }
+                            }
                         )
                     }
                 }
+
+                // ------------------- v0.8.0 식전/식후 · 아침/점심/저녁/자기전 자동 체크
+                Spacer(Modifier.height(6.dp))
+                Text("식전인가요, 식후인가요?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Medication.MEAL_TIMINGS.forEach { timing ->
+                        ChoiceChip(
+                            selected = form.mealTiming == timing,
+                            label = timing,
+                            onClick = { onChange { it.copy(mealTiming = timing) } }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("언제 드시나요?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    Medication.SLOT_ORDER.forEach { slot ->
+                        val selected = form.timeSlots.contains(slot)
+                        ChoiceChip(
+                            selected = selected,
+                            label = slot,
+                            onClick = {
+                                onChange { current ->
+                                    val slots = current.timeSlots.toMutableList()
+                                    if (slots.contains(slot)) slots.remove(slot) else slots.add(slot)
+                                    current.copy(
+                                        timeSlots = Medication.SLOT_ORDER.filter { it in slots },
+                                        slotsTouched = true
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+                val effectiveSlots = form.timeSlots.ifEmpty { defaultTimeSlotsFor(form.dailyDoses) }
                 Text(
-                    "알림 시각: ${MedicationAlarmScheduler.timesText(form.dailyDoses)}",
+                    "알림 시각: " + effectiveSlots.joinToString(", ") { slot ->
+                        MedicationAlarmScheduler.timeText(MedicationAlarmScheduler.minutesForSlot(slot))
+                    },
                     fontSize = 15.sp,
                     color = Green
                 )
+                if (form.doseHint.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        form.doseHint,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Green
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = form.prescribedDate,
@@ -5076,6 +6441,8 @@ private fun ProfileEditScreen(
     onEditMedication: (String) -> Unit,
     onDeleteMedication: (String) -> Unit,
     onToggleMedicationAlarm: (String, Boolean) -> Unit,
+    onPrescriptionCamera: () -> Unit,
+    onPrescriptionGallery: () -> Unit,
     onSave: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -5247,6 +6614,26 @@ private fun ProfileEditScreen(
             Spacer(Modifier.width(8.dp))
             Text("약 추가하기", fontSize = 18.sp)
         }
+        Spacer(Modifier.height(6.dp))
+        // v0.8.0: 처방전·약 봉투 사진으로 한 번에 등록
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onPrescriptionCamera,
+                modifier = Modifier.weight(1f).height(52.dp),
+                contentPadding = PaddingValues(horizontal = 6.dp)
+            ) {
+                Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("📷 처방전 사진 찍기", fontSize = 15.sp)
+            }
+            OutlinedButton(
+                onClick = onPrescriptionGallery,
+                modifier = Modifier.weight(1f).height(52.dp),
+                contentPadding = PaddingValues(horizontal = 6.dp)
+            ) {
+                Text("앨범에서 고르기", fontSize = 15.sp)
+            }
+        }
 
         if (ui.editError.isNotBlank()) {
             Spacer(Modifier.height(10.dp))
@@ -5279,20 +6666,8 @@ private fun ProfileEditScreen(
 }
 
 // ================================================================ 화면 데이터
-private val quickPlaces = listOf("부천역", "부천시청", "순천향대 부천병원", "역곡역", "부천 중앙공원")
-
-private data class ScheduleItem(val title: String, val place: String, val time: String)
-
-private val scheduleItems = listOf(
-    ScheduleItem("내과 진료", "순천향대 부천병원", "12월 8일 (화) 오전 10:30"),
-    ScheduleItem("건강검진", "부천시 보건소", "12월 12일 (토) 오후 2:00")
-)
-
-private val fundItems = listOf(
-    "12월 3일 · 자녀 지주성 님 입금" to "+50,000원",
-    "12월 5일 · 병원비" to "-12,000원",
-    "11월 28일 · 약국" to "-8,500원"
-)
+// v0.8.0: 고정 예시 목록(quickPlaces·scheduleItems·fundItems)은 모두 지웠습니다.
+//       빈 상태에서 시작해 사용자가 직접 넣은 곳·일정·내역만 보여 줍니다.
 
 /** 길찾기 화면 이동수단 고르기 버튼 문구 */
 private fun searchModeLabel(mode: TravelMode): String = when (mode) {
@@ -5333,5 +6708,513 @@ private fun routeSteps(destination: String, mode: TravelMode): List<Pair<String,
         "이동" to "88번 버스 또는 7호선 이용 (약 12분)",
         "환승" to "${destination} 방향으로 환승",
         "도착" to "${destination}까지 도보 3분"
+    )
+}
+
+// ==================================================== v0.8.0 새 확인창·입력창
+
+/**
+ * 처방전·약 봉투 사진에서 찾은 약을 확인하는 창.
+ * 찾은 약마다 하루 횟수·식전식후·시간대·며칠치를 고칠 수 있고,
+ * 못 찾았을 때는 인식한 글자를 보며 직접 이름을 적어 넣을 수 있습니다.
+ */
+@Composable
+private fun PrescriptionOcrDialog(
+    confirm: PrescriptionOcrUi,
+    onToggleItem: (Int) -> Unit,
+    onUpdateItem: (Int, (PrescriptionDrug) -> PrescriptionDrug) -> Unit,
+    onAddItem: () -> Unit,
+    onRemoveItem: (Int) -> Unit,
+    onRegister: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var showRaw by remember { mutableStateOf(false) }
+    val selectable = confirm.items.count { it.selected && it.name.isNotBlank() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("📷 처방전·약 봉투에서 찾은 약", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                if (confirm.notice.isNotBlank()) {
+                    Text(confirm.notice, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                confirm.items.forEachIndexed { index, item ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = Pale)
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(
+                                    checked = item.selected,
+                                    onCheckedChange = { onToggleItem(index) }
+                                )
+                                OutlinedTextField(
+                                    value = item.name,
+                                    onValueChange = { value -> onUpdateItem(index) { it.copy(name = value) } },
+                                    label = { Text("약 이름") },
+                                    singleLine = true,
+                                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            if (item.correctedFrom.isNotBlank()) {
+                                Text(
+                                    "사진에 적힌 글자: ${item.correctedFrom}",
+                                    fontSize = 12.sp,
+                                    color = Color.Gray
+                                )
+                            }
+
+                            Text("하루 몇 번", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                listOf(1, 2, 3).forEach { n ->
+                                    ChoiceChip(
+                                        selected = item.dailyDoses == n,
+                                        label = "${n}번",
+                                        onClick = {
+                                            onUpdateItem(index) {
+                                                it.copy(
+                                                    dailyDoses = n,
+                                                    timeSlots = if (it.timeSlots.size == n) it.timeSlots
+                                                    else defaultTimeSlotsFor(n)
+                                                )
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+
+                            Text("식전 / 식후", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                Medication.MEAL_TIMINGS.forEach { timing ->
+                                    ChoiceChip(
+                                        selected = item.mealTiming == timing,
+                                        label = timing,
+                                        onClick = { onUpdateItem(index) { it.copy(mealTiming = timing) } }
+                                    )
+                                }
+                            }
+
+                            Text("언제", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Row(Modifier.horizontalScroll(rememberScrollState())) {
+                                Medication.SLOT_ORDER.forEach { slot ->
+                                    ChoiceChip(
+                                        selected = item.timeSlots.contains(slot),
+                                        label = slot,
+                                        onClick = {
+                                            onUpdateItem(index) { current ->
+                                                val slots = current.timeSlots.toMutableList()
+                                                if (slots.contains(slot)) slots.remove(slot) else slots.add(slot)
+                                                current.copy(timeSlots = Medication.SLOT_ORDER.filter { it in slots })
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(
+                                    value = item.daysSupply.toString(),
+                                    onValueChange = { value ->
+                                        val days = value.filter { it.isDigit() }.take(3).toIntOrNull() ?: 1
+                                        onUpdateItem(index) { it.copy(daysSupply = days.coerceIn(1, 365)) }
+                                    },
+                                    label = { Text("며칠치") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier.width(120.dp)
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    "알림: " + item.timeSlots.ifEmpty { defaultTimeSlotsFor(item.dailyDoses) }
+                                        .joinToString(", ") { slot ->
+                                            MedicationAlarmScheduler.timeText(MedicationAlarmScheduler.minutesForSlot(slot))
+                                        },
+                                    fontSize = 12.sp,
+                                    color = Green
+                                )
+                            }
+                            if (item.fromApi) {
+                                Text("✅ 식약처 안내로 하루 횟수·시간대를 채웠어요", fontSize = 12.sp, color = Green)
+                            }
+                            TextButton(onClick = { onRemoveItem(index) }, contentPadding = PaddingValues(0.dp)) {
+                                Text("이 약 빼기", fontSize = 13.sp, color = Red)
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(onClick = onAddItem, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("약 직접 추가", fontSize = 15.sp)
+                }
+
+                if (confirm.rawText.isNotBlank()) {
+                    TextButton(onClick = { showRaw = !showRaw }, contentPadding = PaddingValues(0.dp)) {
+                        Text(
+                            if (showRaw) "인식한 글자 숨기기" else "인식한 글자 보기",
+                            fontSize = 13.sp,
+                            color = Color.Gray
+                        )
+                    }
+                    if (showRaw) {
+                        Text(confirm.rawText, fontSize = 12.sp, color = Color.DarkGray)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onRegister, enabled = selectable > 0) {
+                Text("선택한 약 모두 등록 ($selectable)", fontSize = 16.sp)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("닫기", fontSize = 16.sp) }
+        }
+    )
+}
+
+/** 일정 추가 */
+@Composable
+private fun ScheduleFormDialog(
+    form: ScheduleFormUi,
+    onChange: ((ScheduleFormUi) -> ScheduleFormUi) -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("📅 일정 추가", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = form.title,
+                    onValueChange = { value -> onChange { it.copy(title = value, error = "") } },
+                    label = { Text("일정 이름 (예: 내과 진료)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.date,
+                    onValueChange = { value -> onChange { it.copy(date = value, error = "") } },
+                    label = { Text("날짜 (2026-12-09 또는 12월 9일)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.time,
+                    onValueChange = { value -> onChange { it.copy(time = value) } },
+                    label = { Text("시간 (예: 오전 10:30)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.place,
+                    onValueChange = { value -> onChange { it.copy(place = value) } },
+                    label = { Text("장소 (선택)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (form.error.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(form.error, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Red)
+                }
+            }
+        },
+        confirmButton = { Button(onClick = onSave) { Text("저장", fontSize = 17.sp) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소", fontSize = 16.sp) } }
+    )
+}
+
+/** 반려동물 병원 일정 추가 */
+@Composable
+private fun PetFormDialog(
+    form: PetFormUi,
+    onChange: ((PetFormUi) -> PetFormUi) -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("🐾 반려동물 병원 일정", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = form.petName,
+                    onValueChange = { value -> onChange { it.copy(petName = value) } },
+                    label = { Text("반려동물 이름 (예: 콩이)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.clinicName,
+                    onValueChange = { value -> onChange { it.copy(clinicName = value, error = "") } },
+                    label = { Text("동물병원 이름") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.date,
+                    onValueChange = { value -> onChange { it.copy(date = value, error = "") } },
+                    label = { Text("진료 날짜 (2026-12-09 또는 12월 9일)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.time,
+                    onValueChange = { value -> onChange { it.copy(time = value) } },
+                    label = { Text("진료 시간 (예: 오후 3:00)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.memo,
+                    onValueChange = { value -> onChange { it.copy(memo = value) } },
+                    label = { Text("메모 (예: 예방접종)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (form.error.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(form.error, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Red)
+                }
+            }
+        },
+        confirmButton = { Button(onClick = onSave) { Text("저장", fontSize = 17.sp) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소", fontSize = 16.sp) } }
+    )
+}
+
+/** 가족 공금 내역 추가 */
+@Composable
+private fun FundFormDialog(
+    form: FundFormUi,
+    onChange: ((FundFormUi) -> FundFormUi) -> Unit,
+    onSave: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("가족 공금 내역 추가", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = form.deposit, onClick = { onChange { it.copy(deposit = true) } })
+                    Text("받은 돈", fontSize = 16.sp, color = Ink)
+                    Spacer(Modifier.width(12.dp))
+                    RadioButton(selected = !form.deposit, onClick = { onChange { it.copy(deposit = false) } })
+                    Text("쓴 돈", fontSize = 16.sp, color = Ink)
+                }
+                OutlinedTextField(
+                    value = form.title,
+                    onValueChange = { value -> onChange { it.copy(title = value, error = "") } },
+                    label = { Text("내역 (예: 병원비, 자녀 입금)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.amount,
+                    onValueChange = { value ->
+                        onChange { it.copy(amount = value.filter { ch -> ch.isDigit() }.take(9), error = "") }
+                    },
+                    label = { Text("금액 (원)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.date,
+                    onValueChange = { value -> onChange { it.copy(date = value, error = "") } },
+                    label = { Text("날짜 (오늘, 2026-12-09)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (form.error.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(form.error, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Red)
+                }
+            }
+        },
+        confirmButton = { Button(onClick = onSave) { Text("저장", fontSize = 17.sp) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("취소", fontSize = 16.sp) } }
+    )
+}
+
+/** 가족 단톡방 연결 */
+@Composable
+private fun FamilyChatDialog(
+    draft: String,
+    savedUrl: String,
+    onDraftChange: (String) -> Unit,
+    onSave: () -> Unit,
+    onSendNews: () -> Unit,
+    onOpenLink: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("💬 가족 단톡방 연결", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Text(
+                    "가족 오픈채팅방 링크를 넣어 두면 다음부터는 버튼 한 번으로 방을 열 수 있어요.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = onDraftChange,
+                    label = { Text("오픈채팅방 링크 (https://open.kakao.com/...)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("비워 두고 저장하면 링크를 지웁니다.", fontSize = 12.sp, color = Color.Gray)
+                Spacer(Modifier.height(10.dp))
+                if (savedUrl.isNotBlank()) {
+                    OutlinedButton(onClick = onOpenLink, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                        Text("저장된 단톡방 열기", fontSize = 16.sp)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                Button(onClick = onSendNews, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                    Icon(Icons.Default.Chat, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("카톡으로 오늘 소식 보내기", fontSize = 16.sp)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "복용약·혈압·미수령 혜택·다음 일정을 한 통에 담아 보냅니다.",
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+            }
+        },
+        confirmButton = { Button(onClick = onSave) { Text("저장", fontSize = 17.sp) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("닫기", fontSize = 16.sp) } }
+    )
+}
+
+/** 택시 부르기 */
+@Composable
+private fun TaxiDialog(
+    destination: String,
+    installedApps: List<String>,
+    onLaunchApp: (String) -> Unit,
+    onCall: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("🚕 택시 부르기", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                if (destination.isNotBlank()) {
+                    Text("가실 곳: $destination", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (installedApps.isEmpty()) {
+                    Text(
+                        "카카오 T·우버 앱이 깔려 있지 않아요. 아래 콜택시 전화로 바로 부르실 수 있어요.",
+                        fontSize = 15.sp,
+                        color = Ink
+                    )
+                } else {
+                    installedApps.forEach { app ->
+                        Button(
+                            onClick = { onLaunchApp(app) },
+                            modifier = Modifier.fillMaxWidth().height(54.dp)
+                        ) {
+                            Icon(Icons.Default.LocalTaxi, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("$app 열기", fontSize = 17.sp)
+                        }
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("전화로 부르기", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text(
+                    "어르신이 직접 통화하시면 기사님이 위치를 물어볼 수 있어요.",
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+                Spacer(Modifier.height(6.dp))
+                Button(
+                    onClick = { onCall("1644-2255") },
+                    modifier = Modifier.fillMaxWidth().height(58.dp),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(Icons.Default.Call, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("콜택시 전화 1644-2255", fontSize = 17.sp)
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("닫기", fontSize = 16.sp) } }
+    )
+}
+
+/** 위젯 추가 & 삼성 전원(측면) 버튼 두 번 누르기 설정 안내 */
+@Composable
+private fun WidgetGuideDialog(onOpenSettings: () -> Unit, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                "📱 위젯 추가 & 측면 버튼 설정",
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold,
+                color = Ink
+            )
+        },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                Text("1) 바탕화면에 큰 버튼 놓기", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    "① 홈 화면의 빈 곳을 손가락으로 길게 누릅니다.\n" +
+                        "② 아래쪽의 '위젯'을 누릅니다.\n" +
+                        "③ 목록에서 '길안내'를 찾아 누릅니다.\n" +
+                        "④ '🎙️ 길안내 말하기' 를 홈 화면으로 끌어다 놓습니다.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(12.dp))
+                Text("2) 전원(측면) 버튼 두 번 눌러 길안내 열기", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    "삼성 폰 기준입니다.\n" +
+                        "① 설정 → 유용한 기능 → 측면 버튼을 누릅니다.\n" +
+                        "② '두 번 누르기' 를 누릅니다.\n" +
+                        "③ 목록에서 '길안내' 를 고릅니다.\n" +
+                        "④ 이제 측면 버튼을 두 번 누르면 길안내 음성이 바로 시작됩니다.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "위젯을 누르면 삐 소리 뒤에 바로 말씀하실 수 있어요. (\"부천역까지 도보로 안내해줘\")",
+                    fontSize = 14.sp,
+                    color = Color.DarkGray
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onOpenSettings) { Text("폰 설정 열기", fontSize = 16.sp) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("닫기", fontSize = 16.sp) } }
     )
 }
