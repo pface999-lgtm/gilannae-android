@@ -27,8 +27,8 @@ android {
         applicationId = "com.gilannae.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.7.3"
+        versionCode = 11
+        versionName = "0.7.4"
 
         buildConfigField("String", "TAGO_API_KEY", "\"$tagoApiKey\"")
         buildConfigField("String", "TAGO_CITY_CODE", "\"31050\"")
@@ -61,4 +61,6 @@ dependencies {
 
     // 순수 Kotlin 로직(약 이름 발음 보정 등) JVM 단위 테스트
     testImplementation("junit:junit:4.13.2")
+    // 단위 테스트에서도 진짜 org.json 으로 식약처 응답을 파싱하도록 (Android 스텁 대신)
+    testImplementation("org.json:json:20240303")
 }

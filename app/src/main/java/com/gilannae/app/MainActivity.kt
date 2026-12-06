@@ -66,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,6 +75,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -86,6 +89,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -199,6 +203,12 @@ class GilannaeUiState {
     var notReceivedCount by mutableStateOf(0)
     var receivedCount by mutableStateOf(0)
 
+    /** 올해 국가건강검진 대상이면 그 혜택 항목 (아니면 null) */
+    var checkupBenefit by mutableStateOf<WelfareBenefit?>(null)
+
+    /** 홈 화면 위 알림 배너에 띄울, 아직 안 받은 건강 지원 (검진·스케일링·예방접종 등) */
+    var homeReminders by mutableStateOf<List<HomeReminder>>(emptyList())
+
     var guardianName by mutableStateOf("")
     var guardianPhone by mutableStateOf("")
     var guardianSaved by mutableStateOf(false)
@@ -238,6 +248,13 @@ class GilannaeUiState {
     var medicationReminder by mutableStateOf<MedicationReminderUi?>(null)
 }
 
+/** 홈 화면 위 알림 배너 한 줄 (혜택 화면으로 누르면 이동) */
+data class HomeReminder(
+    val benefitId: String,
+    val title: String,
+    val detail: String = ""
+)
+
 /**
  * 등록 전 확인 카드의 내용.
  * heardAs: 음성인식이 받아 적은 그대로 (다르면 화면에 함께 보여 줍니다)
@@ -250,7 +267,14 @@ data class MedicationConfirmUi(
     val heardAs: String = "",
     val prescribedDate: LocalDate = LocalDate.now(),
     val daysSupply: Int = 30,
-    val editing: Boolean = false
+    val editing: Boolean = false,
+    /** 식약처 허가정보에서 받은 업체명·전문/일반 구분 (확인 카드에 보여 줍니다) */
+    val company: String = "",
+    val otcType: String = "",
+    /** 허가된 제품 이름 (내장 사전 이름과 다를 때만) */
+    val licenseName: String = "",
+    /** 내장 사전 효능과 별개로 함께 보여 줄 식약처 효능 요약 */
+    val apiNote: String = ""
 )
 
 /** 직접 입력으로 약을 등록할 때 쓰는 입력값 */
@@ -261,7 +285,18 @@ data class MedicationFormUi(
     val prescribedDate: String = LocalDate.now().toString(),
     val daysSupply: String = "30",
     val alarmEnabled: Boolean = true,
-    val error: String = ""
+    val error: String = "",
+    /** 약 이름칸을 직접 고쳤는지 (고친 뒤에만 자동완성 목록을 띄웁니다) */
+    val nameTouched: Boolean = false,
+    /** 자동완성 후보 (내장 사전 + 식약처 실시간) */
+    val suggestions: List<DrugSuggestion> = emptyList(),
+    val suggestBusy: Boolean = false,
+    /** 🔍 약 정보 조회 진행 중 */
+    val lookupBusy: Boolean = false,
+    /** 🔍 조회 결과 (업체·전문/일반·효능·복용 횟수) */
+    val lookupNote: String = "",
+    val company: String = "",
+    val otcType: String = ""
 )
 
 /** 복용 알림을 눌러 열렸을 때의 안내 */
@@ -299,6 +334,9 @@ class MainActivity : ComponentActivity() {
     /** 실시간 대중교통 조회용 (화면 밖에서 받아 와 결과만 화면 상태에 옮깁니다) */
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var transitJob: Job? = null
+
+    /** 약 이름 자동완성 조회 (입력이 멎으면 300ms 뒤 식약처에 묻습니다) */
+    private var medicationSuggestJob: Job? = null
 
     /** 같은 목적지·이동수단에 대해 막차 안내를 이미 읽었는지 기억 */
     private var transitWarnedFor: String? = null
@@ -459,21 +497,44 @@ class MainActivity : ComponentActivity() {
         if (profile != null) {
             ui.birthYear = profile.birthDate.year
             ui.age = welfare.ageOfBirthDate(profile.birthDate)
-            ui.benefits = welfare.benefitsForAge(ui.age)
-            ui.notReceivedCount = welfare.notReceivedForAge(ui.age).size
-            ui.receivedCount = welfare.receivedCountForAge(ui.age)
         } else {
             ui.birthYear = store.birthYear()
             ui.age = welfare.ageOf(ui.birthYear)
-            ui.benefits = welfare.benefitsFor(ui.birthYear)
-            ui.notReceivedCount = welfare.notReceived(ui.birthYear).size
-            ui.receivedCount = welfare.receivedCount(ui.birthYear)
         }
+        applyBenefits(ui.birthYear, ui.age)
 
         ui.guardianSaved = family.hasGuardian()
         ui.familyRequests = family.requests()
         if (ui.guardianName.isBlank()) ui.guardianName = family.guardianName().orEmpty()
         if (ui.guardianPhone.isBlank()) ui.guardianPhone = AccountInput.phoneDigits(family.guardianPhone().orEmpty())
+    }
+
+    /**
+     * 복지 혜택 목록을 다시 고릅니다.
+     * 출생연도·나이·성별에 맞춰 국가건강검진·치과 스케일링·암검진을 맨 위에 넣고,
+     * 나이 기준의 고정 혜택을 뒤에 붙입니다. 아직 안 받은 항목은 홈 배너에도 올립니다.
+     */
+    private fun applyBenefits(birthYear: Int, age: Int) {
+        val gender = store.currentUser()?.gender.orEmpty()
+        val list = welfare.benefitsForProfile(birthYear, age, gender)
+
+        ui.checkupBenefit = welfare.checkupBenefit(birthYear)
+        ui.benefits = list
+        ui.notReceivedCount = list.count { welfare.statusOf(it.id) == BenefitStatus.NOT_RECEIVED }
+        ui.receivedCount = list.count { welfare.statusOf(it.id) == BenefitStatus.RECEIVED }
+
+        // 홈 배너는 먼저 챙길 것부터: 검진 → 스케일링 → 독감·폐렴구균 → 암검진 → 나머지
+        val priority = listOf(
+            "national_checkup", "dental_scaling", "flu_vaccine", "pneumococcus_vaccine",
+            "cancer_stomach", "cancer_breast", "cancer_colorectal", "dental_implant"
+        )
+        ui.homeReminders = list
+            .filter { it.remind && welfare.statusOf(it.id) == BenefitStatus.NOT_RECEIVED }
+            .sortedBy { benefit ->
+                val base = benefit.id.substringBeforeLast('_')
+                priority.indexOf(base).let { if (it < 0) priority.size else it }
+            }
+            .map { HomeReminder(it.id, it.remindTitle.ifBlank { it.title }, it.remindDetail) }
     }
 
     /**
@@ -520,9 +581,9 @@ class MainActivity : ComponentActivity() {
             parts.add(sentence)
         }
 
-        val notReceived = welfare.notReceivedForAge(benefitAge())
-        if (notReceived.isNotEmpty()) {
-            parts.add("받으실 수 있는 혜택 중 ${notReceived.size}건을 아직 받지 않으셨어요.")
+        val notReceived = ui.notReceivedCount
+        if (notReceived > 0) {
+            parts.add("받으실 수 있는 혜택 중 ${notReceived}건을 아직 받지 않으셨어요.")
         }
         return if (parts.isEmpty()) null else parts.joinToString(" ")
     }
@@ -1054,14 +1115,12 @@ class MainActivity : ComponentActivity() {
         val speech = medicationConfirmSpeech(confirm)
         // 음성으로 등록하던 중이면 삐 소리 뒤에 "맞아요" 라고 답할 수 있게 바로 듣습니다.
         if (listenForAnswer) speakAndListen(speech) else speakOnly(speech)
-        // 내장 사전에 없는 약이면 식약처 e약은요도 한 번 시도합니다.
+        // 내장 사전에 있든 없든, 식약처에서 업체·전문/일반·효능을 받아 확인 카드를 채웁니다.
         // (미승인·오프라인은 조용히 건너뛰고 내장 사전·직접 입력으로 이어 갑니다)
-        if (!medDraft.fromDictionary) {
-            lookupDrugInfoOnline(name)
-        }
+        lookupDrugInfoOnline(name)
     }
 
-    /** 식약처 e약은요에서 효능을 찾으면 열려 있는 확인 카드에 바로 채워 넣습니다. */
+    /** 식약처에서 약 정보를 찾으면 열려 있는 확인 카드에 바로 채워 넣습니다. */
     private fun lookupDrugInfoOnline(name: String) {
         val key = store.tagoApiKey()
         if (key.isBlank()) return
@@ -1070,8 +1129,29 @@ class MainActivity : ComponentActivity() {
             val drug = result.drug ?: return@launch
             val confirm = ui.medicationConfirm ?: return@launch
             if (confirm.editing || confirm.name != name) return@launch
-            ui.medicationConfirm = confirm.copy(purpose = drug.purpose)
-            medDraft = medDraft.copy(purpose = drug.purpose)
+
+            // 내장 사전에 효능이 없을 때만 식약처 요약으로 채우고, 있으면 함께 보여 줍니다.
+            val purpose = confirm.purpose.ifBlank { drug.purpose }
+            val doses = if (confirm.purpose.isBlank()) {
+                drug.dailyDoses?.coerceIn(1, 3) ?: confirm.dailyDoses
+            } else {
+                confirm.dailyDoses
+            }
+            ui.medicationConfirm = confirm.copy(
+                purpose = purpose,
+                dailyDoses = doses,
+                company = drug.company,
+                otcType = drug.otcType,
+                licenseName = drug.name.takeIf {
+                    MedicationDictionary.normalize(it) != MedicationDictionary.normalize(confirm.name)
+                }.orEmpty(),
+                apiNote = if (confirm.purpose.isNotBlank() && drug.purpose.isNotBlank() && drug.purpose != confirm.purpose) {
+                    "식약처 효능: ${drug.purpose}"
+                } else {
+                    ""
+                }
+            )
+            medDraft = medDraft.copy(purpose = purpose, dailyDoses = doses)
             ui.notice = result.message
         }
     }
@@ -1145,6 +1225,8 @@ class MainActivity : ComponentActivity() {
             heardAs = "",
             fromDictionary = match != null
         )
+        // 고친 이름으로 식약처에서 업체·전문 구분을 다시 채웁니다.
+        lookupDrugInfoOnline(updated.name)
         speakOnly(medicationConfirmSpeech(updated))
     }
 
@@ -1193,6 +1275,147 @@ class MainActivity : ComponentActivity() {
 
     fun updateMedicationForm(update: (MedicationFormUi) -> MedicationFormUi) {
         ui.medicationForm = ui.medicationForm?.let(update)
+    }
+
+    // ------------------------------------------------ 약 이름 자동완성 (v0.7.4)
+
+    /**
+     * 약 이름을 넣는 동안 부릅니다.
+     * - 내장 사전 후보(최대 3개)는 바로 띄우고,
+     * - 식약처 전문의약품 허가정보는 300ms 기다렸다가(디바운스) 최대 5개를 더 가져옵니다.
+     */
+    fun searchMedicationSuggestions(raw: String) {
+        val form = ui.medicationForm ?: return
+        val query = raw.trim()
+        medicationSuggestJob?.cancel()
+
+        if (query.length < 2) {
+            if (form.suggestions.isNotEmpty() || form.suggestBusy) {
+                ui.medicationForm = form.copy(suggestions = emptyList(), suggestBusy = false)
+            }
+            return
+        }
+
+        val local = MedicationDictionary.suggestions(query, 3).map { drug ->
+            DrugSuggestion(name = drug.name, purpose = drug.purpose, otcType = drug.category)
+        }
+        ui.medicationForm = form.copy(suggestions = local, suggestBusy = true)
+
+        val key = store.tagoApiKey()
+        if (key.isBlank()) {
+            ui.medicationForm = ui.medicationForm?.copy(suggestBusy = false)
+            return
+        }
+        medicationSuggestJob = uiScope.launch {
+            delay(300)
+            val remote = withContext(Dispatchers.IO) { MedicationInfoApi.suggest(key, query, 5) }
+            val current = ui.medicationForm ?: return@launch
+            if (current.name.trim() != query) return@launch
+            // 내장 사전 후보를 먼저, 그 뒤에 식약처 제품 후보를 붙입니다.
+            val byName = LinkedHashMap<String, DrugSuggestion>()
+            (current.suggestions + remote).forEach { suggestion ->
+                val keyName = MedicationDictionary.normalize(suggestion.name)
+                byName.putIfAbsent(keyName.ifBlank { suggestion.name }, suggestion)
+            }
+            ui.medicationForm = current.copy(suggestions = byName.values.toList(), suggestBusy = false)
+        }
+    }
+
+    /** 자동완성 후보를 눌렀을 때: 이름·효능·복용 횟수를 바로 채우고 목록을 닫습니다. */
+    fun applyMedicationSuggestion(suggestion: DrugSuggestion) {
+        val form = ui.medicationForm ?: return
+        val fromApi = suggestion.company.isNotBlank() || suggestion.otcType == "전문의약품"
+        val filledName = if (fromApi) shortProductName(suggestion.name) else suggestion.name
+        ui.medicationForm = form.copy(
+            name = filledName.ifBlank { suggestion.name },
+            purpose = suggestion.purpose.ifBlank { form.purpose },
+            dailyDoses = suggestion.dailyDoses?.coerceIn(1, 3) ?: form.dailyDoses,
+            nameTouched = false,
+            suggestions = emptyList(),
+            suggestBusy = false,
+            lookupBusy = false,
+            company = suggestion.company,
+            otcType = suggestion.otcType,
+            lookupNote = if (fromApi) {
+                buildLookupNote(
+                    suggestion.name, suggestion.company, suggestion.otcType,
+                    suggestion.purpose.takeIf { form.purpose.isBlank() }.orEmpty(),
+                    suggestion.dailyDoses, "식약처 전문의약품 허가정보"
+                )
+            } else {
+                ""
+            },
+            error = ""
+        )
+    }
+
+    /** 🔍 약 정보 조회: 입력한 이름으로 식약처에서 효능·업체·복용 횟수를 받아 옵니다. */
+    fun lookupMedicationForForm() {
+        val form = ui.medicationForm ?: return
+        val name = form.name.trim()
+        if (name.isEmpty()) {
+            ui.medicationForm = form.copy(error = "약 이름을 입력해 주세요.")
+            return
+        }
+        if (form.lookupBusy) return
+        ui.medicationForm = form.copy(lookupBusy = true, lookupNote = "", error = "")
+        uiScope.launch {
+            val key = store.tagoApiKey()
+            val result = withContext(Dispatchers.IO) { MedicationInfoApi.fetch(key, name) }
+            val current = ui.medicationForm ?: return@launch
+            if (current.name.trim() != name) return@launch
+            val drug = result.drug
+            ui.medicationForm = if (drug == null) {
+                current.copy(
+                    lookupBusy = false,
+                    lookupNote = result.message.ifBlank { "'$name' 를 식약처에서 찾지 못했어요" }
+                )
+            } else {
+                val note = buildLookupNote(
+                    drug.name, drug.company, drug.otcType, drug.purpose, drug.dailyDoses, drug.source
+                ) + if (MedicationDictionary.normalize(drug.name) != MedicationDictionary.normalize(name)) {
+                    "\n허가명: ${drug.name}"
+                } else {
+                    ""
+                }
+                current.copy(
+                    lookupBusy = false,
+                    purpose = drug.purpose.ifBlank { current.purpose },
+                    dailyDoses = drug.dailyDoses?.coerceIn(1, 3) ?: current.dailyDoses,
+                    company = drug.company,
+                    otcType = drug.otcType,
+                    lookupNote = note,
+                    nameTouched = false,
+                    suggestions = emptyList(),
+                    suggestBusy = false
+                )
+            }
+        }
+    }
+
+    /** 조회 결과를 입력칸 아래에 보여 줄 한 덩어리 글로 만듭니다. */
+    private fun buildLookupNote(
+        licenseName: String,
+        company: String,
+        otcType: String,
+        purpose: String,
+        dailyDoses: Int?,
+        source: String
+    ): String {
+        val lines = mutableListOf<String>()
+        val who = listOf(company, otcType).filter { it.isNotBlank() }.joinToString(" · ")
+        if (who.isNotBlank()) lines.add(who)
+        if (purpose.isNotBlank()) lines.add("효능: $purpose")
+        val doses = dailyDoses?.coerceIn(1, 3)
+        if (doses != null) lines.add("하루 $doses" + "번 복용 (용법·용량에서 찾음)")
+        if (lines.isNotEmpty() && source.isNotBlank()) lines.add(source)
+        return lines.joinToString("\n")
+    }
+
+    /** "심바스테롤정20밀리그람(심바스타틴)" → "심바스테롤정20밀리그람" (카드에 읽기 좋게) */
+    private fun shortProductName(fullName: String): String {
+        val trimmed = fullName.substringBefore('(').trim()
+        return trimmed.ifBlank { fullName.trim() }
     }
 
     /** 직접 입력한 내용도 바로 저장하지 않고 확인 카드를 거칩니다. */
@@ -2274,6 +2497,9 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 MedicationFormDialog(
                     form = form,
                     onChange = activity::updateMedicationForm,
+                    onSearchSuggestions = activity::searchMedicationSuggestions,
+                    onPickSuggestion = activity::applyMedicationSuggestion,
+                    onLookup = activity::lookupMedicationForForm,
                     onSubmit = activity::submitMedicationForm,
                     onDismiss = activity::dismissMedicationForm
                 )
@@ -2383,6 +2609,48 @@ private fun HomeScreen(
             color = Ink
         )
         Spacer(Modifier.height(10.dp))
+
+        // ------------------------------------------- 건강 지원 알림 배너 (v0.7.4)
+        if (ui.homeReminders.isNotEmpty()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onFeature("benefits") },
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text(
+                        "오늘 챙기실 건강 지원이 있어요",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Red
+                    )
+                    ui.homeReminders.take(5).forEach { reminder ->
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            reminder.title,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Ink
+                        )
+                        if (reminder.detail.isNotBlank()) {
+                            Text(reminder.detail, fontSize = 14.sp, color = Color.DarkGray)
+                        }
+                    }
+                    if (ui.homeReminders.size > 5) {
+                        Text("외 ${ui.homeReminders.size - 5}건 더 있어요", fontSize = 14.sp, color = Color.DarkGray)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "눌러서 혜택 확인 · 받으셨으면 완료 체크",
+                        fontSize = 14.sp,
+                        color = Green
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
 
         // 내 정보 · 로그인 · 회원가입
         if (profile == null) {
@@ -2722,9 +2990,53 @@ private fun NavigationScreen(
     onRegisterHospital: () -> Unit,
     onBack: () -> Unit
 ) {
+    var destinationInput by remember { mutableStateOf("") }
+    var searchMode by remember { mutableStateOf(TravelMode.TRANSIT) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+
     ScreenColumn(title = "길찾기", onBack = onBack) {
-        Text("어디로 가실까요?", fontSize = 20.sp, color = Ink)
-        Spacer(Modifier.height(10.dp))
+        // ---------------------------------------- 목적지 직접 입력 (v0.7.4)
+        OutlinedTextField(
+            value = destinationInput,
+            onValueChange = { destinationInput = it },
+            label = { Text("어디로 가실까요?") },
+            placeholder = { Text("예: 평택대학교, 부천역") },
+            singleLine = true,
+            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 21.sp, fontWeight = FontWeight.Bold),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        Text("어떻게 가실까요?", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+            listOf(TravelMode.WALK, TravelMode.TRANSIT, TravelMode.BUS, TravelMode.SUBWAY).forEach { mode ->
+                ChoiceChip(
+                    selected = searchMode == mode,
+                    label = searchModeLabel(mode),
+                    onClick = { searchMode = mode }
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Button(
+            onClick = {
+                val destination = destinationInput.trim()
+                if (destination.isNotEmpty()) {
+                    focus.clearFocus()
+                    keyboard?.hide()
+                    onPick(destination, searchMode)
+                }
+            },
+            enabled = destinationInput.isNotBlank(),
+            modifier = Modifier.fillMaxWidth().height(58.dp)
+        ) {
+            Icon(Icons.Default.Map, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("길안내 시작", fontSize = 19.sp)
+        }
+        Spacer(Modifier.height(12.dp))
+
         Button(onClick = onVoice, modifier = Modifier.fillMaxWidth().height(58.dp)) {
             Icon(Icons.Default.Mic, contentDescription = null)
             Spacer(Modifier.width(8.dp))
@@ -4444,6 +4756,25 @@ private fun MedicationConfirmDialog(
                         fontSize = 19.sp,
                         color = Ink
                     )
+                    if (confirm.company.isNotBlank() || confirm.otcType.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "· " + listOf(confirm.company, confirm.otcType)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" · "),
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Green
+                        )
+                    }
+                    if (confirm.licenseName.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("· 허가명: ${confirm.licenseName}", fontSize = 14.sp, color = Color.DarkGray)
+                    }
+                    if (confirm.apiNote.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("· ${confirm.apiNote}", fontSize = 15.sp, color = Color.DarkGray)
+                    }
                     Spacer(Modifier.height(6.dp))
                     Text(
                         "· 복용: 하루 ${confirm.dailyDoses}번 (${MedicationAlarmScheduler.timesText(confirm.dailyDoses)} 알림)",
@@ -4476,26 +4807,112 @@ private fun MedicationConfirmDialog(
     )
 }
 
-/** 직접 입력으로 약을 등록하는 창 */
+/** 직접 입력으로 약을 등록하는 창 (이름 자동완성 · 🔍 식약처 조회 포함) */
 @Composable
 private fun MedicationFormDialog(
     form: MedicationFormUi,
     onChange: ((MedicationFormUi) -> MedicationFormUi) -> Unit,
+    onSearchSuggestions: (String) -> Unit,
+    onPickSuggestion: (DrugSuggestion) -> Unit,
+    onLookup: () -> Unit,
     onSubmit: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+
+    // 2글자 이상 넣고 300ms 멎으면 자동완성을 부릅니다. (내장 사전은 바로, 식약처는 디바운스)
+    LaunchedEffect(form.name, form.nameTouched) {
+        if (form.nameTouched) onSearchSuggestions(form.name) else onSearchSuggestions("")
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("약 직접 입력해서 등록", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink) },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                OutlinedTextField(
-                    value = form.name,
-                    onValueChange = { value -> onChange { it.copy(name = value, error = "") } },
-                    label = { Text("약 이름 (예: 심바스테롤)") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = form.name,
+                        onValueChange = { value ->
+                            onChange { it.copy(name = value, error = "", nameTouched = true) }
+                        },
+                        label = { Text("약 이름 (예: 심바스테롤)") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            focus.clearFocus()
+                            keyboard?.hide()
+                            onLookup()
+                        },
+                        enabled = !form.lookupBusy,
+                        modifier = Modifier.height(56.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp)
+                    ) {
+                        Text(if (form.lookupBusy) "조회 중" else "🔍 조회", fontSize = 15.sp)
+                    }
+                }
+
+                // -------- 이름을 넣는 동안 뜨는 자동완성 (내장 사전 3 + 식약처 5)
+                if (form.nameTouched && form.name.trim().length >= 2 &&
+                    (form.suggestions.isNotEmpty() || form.suggestBusy)
+                ) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("이 중에 있나요? 누르면 바로 채워져요", fontSize = 13.sp, color = Color.Gray)
+                        if (form.suggestBusy) {
+                            Spacer(Modifier.width(6.dp))
+                            CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 2.dp, color = Green)
+                        }
+                    }
+                    form.suggestions.forEach { suggestion ->
+                        Surface(
+                            color = Color.White,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Color(0xFFD7E2DA)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp)
+                                .clickable {
+                                    focus.clearFocus()
+                                    keyboard?.hide()
+                                    onPickSuggestion(suggestion)
+                                }
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                Text(suggestion.name, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Ink)
+                                val sub = listOf(suggestion.company, suggestion.otcType)
+                                    .filter { it.isNotBlank() }
+                                    .joinToString(" · ")
+                                if (sub.isNotBlank()) {
+                                    Text(sub, fontSize = 13.sp, color = Color.Gray)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+
+                // -------- 🔍 조회 결과
+                if (form.lookupNote.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = Pale)
+                    ) {
+                        Text(
+                            form.lookupNote,
+                            fontSize = 14.sp,
+                            color = Ink,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = form.purpose,
@@ -4876,6 +5293,14 @@ private val fundItems = listOf(
     "12월 5일 · 병원비" to "-12,000원",
     "11월 28일 · 약국" to "-8,500원"
 )
+
+/** 길찾기 화면 이동수단 고르기 버튼 문구 */
+private fun searchModeLabel(mode: TravelMode): String = when (mode) {
+    TravelMode.WALK -> "🚶 도보"
+    TravelMode.TRANSIT -> "🚌 대중교통"
+    TravelMode.BUS -> "🚌 버스"
+    TravelMode.SUBWAY -> "🚇 지하철"
+}
 
 private fun routeSummary(mode: TravelMode): String = when (mode) {
     TravelMode.WALK -> "걸어서 약 12분 · 900m"
