@@ -15,11 +15,19 @@ import java.time.temporal.ChronoUnit
  * 복용약 정보.
  * prescribedDate: 처방받은 날짜, daysSupply: 처방 일수(며칠치)
  * → endDate() 가 약이 떨어지는 날, daysLeft() 가 오늘 기준 남은 일수입니다.
+ *
+ * v0.7.2 부터는 복용 알림에 쓰는 정보도 함께 저장합니다.
+ * - purpose: 무엇 때문에 먹는 약인지 (예: "고지혈증·콜레스테롤 관리")
+ * - dailyDoses: 하루 복용 횟수 (1/2/3)
+ * - alarmEnabled: 복용 시간 알림을 울릴지
  */
 data class Medication(
     val name: String,
     val prescribedDate: LocalDate,
-    val daysSupply: Int
+    val daysSupply: Int,
+    val purpose: String = "",
+    val dailyDoses: Int = 1,
+    val alarmEnabled: Boolean = true
 ) {
     fun endDate(): LocalDate = prescribedDate.plusDays(daysSupply.toLong())
 
@@ -37,7 +45,23 @@ data class Medication(
             else -> "기한이 ${-left}일 지났음"
         }
     }
+
+    /** 하루 복용 횟수 (1~3으로 맞춥니다) */
+    fun doses(): Int = dailyDoses.coerceIn(1, 3)
+
+    /** 효능이 비어 있으면 "복용 중인 약" 으로 대신합니다. */
+    fun purposeText(): String = purpose.trim().ifBlank { "복용 중인 약" }
+
+    /** 저장된 약 카드의 큰 글씨: "하루 1번 · 고지혈증·콜레스테롤 관리 때문에 먹는 약" */
+    fun doseSummaryText(): String = "하루 ${doses()}번 · ${purposeText()} 때문에 먹는 약"
+
+    /** "아침 08:30, 저녁 19:30" / 알림을 꺼 두었으면 안내 문구 */
+    fun alarmTimesText(): String =
+        if (alarmEnabled) MedicationAlarmScheduler.timesText(doses()) else "알림 꺼짐"
 }
+
+/** 요구사항의 이름(MedicationRecord)으로도 같은 약 정보를 가리킵니다. */
+typealias MedicationRecord = Medication
 
 /**
  * 워치·스마트링에서 받은 혈압·맥박 한 건.
@@ -111,6 +135,13 @@ fun vitalTimeText(now: LocalDateTime = LocalDateTime.now()): String =
  * - userId: 로그인 아이디
  * - passwordHash: 비밀번호 SHA-256 해시 (원문은 저장하지 않습니다)
  * - role: "어르신" 또는 "자녀/보호자"
+ *
+ * v0.7.2 에서 상세정보를 더했습니다. (모두 비어 있어도 동작합니다)
+ * - gender: "남성"/"여성"/""
+ * - bloodType: "A형"/"B형"/"O형"/"AB형"/"모름"/""
+ * - address: 주소
+ * - conditions: 질환 정보 (예: "고혈압, 고지혈증")
+ * - guardianName / guardianPhone: 가족(보호자) 연락처 (가족 알림과 같은 값)
  */
 data class UserProfile(
     val name: String,
@@ -118,7 +149,13 @@ data class UserProfile(
     val phone: String,
     val userId: String,
     val passwordHash: String,
-    val role: String
+    val role: String,
+    val gender: String = "",
+    val bloodType: String = "",
+    val address: String = "",
+    val conditions: String = "",
+    val guardianName: String = "",
+    val guardianPhone: String = ""
 ) {
     /** 만 나이. 생일이 지나야 한 살 더 먹습니다. */
     fun age(today: LocalDate = LocalDate.now()): Int = Period.between(birthDate, today).years
@@ -131,10 +168,20 @@ data class UserProfile(
 
     val isSenior: Boolean get() = role == ROLE_SENIOR
 
+    /** 혈액형·질환·주소 중 하나라도 입력했는지 (회원가입 직후 상세정보 안내에 씁니다) */
+    val hasDetails: Boolean
+        get() = gender.isNotBlank() || bloodType.isNotBlank() || address.isNotBlank() || conditions.isNotBlank()
+
     companion object {
         const val ROLE_SENIOR = "어르신"
         const val ROLE_GUARDIAN = "자녀/보호자"
         val ROLES = listOf(ROLE_SENIOR, ROLE_GUARDIAN)
+
+        val GENDERS = listOf("남성", "여성")
+        val BLOOD_TYPES = listOf("A형", "B형", "O형", "AB형", "모름")
+
+        /** 질환 정보 빠른 입력 (어르신이 흔히 갖고 있는 질환) */
+        val COMMON_CONDITIONS = listOf("고혈압", "당뇨", "고지혈증", "심장질환", "관절염", "골다공증")
     }
 }
 
@@ -263,7 +310,13 @@ class GilannaeStore(context: Context) {
                     phone = item.optString("phone"),
                     userId = userId,
                     passwordHash = item.optString("passwordHash"),
-                    role = item.optString("role", UserProfile.ROLE_SENIOR)
+                    role = item.optString("role", UserProfile.ROLE_SENIOR),
+                    gender = item.optString("gender"),
+                    bloodType = item.optString("bloodType"),
+                    address = item.optString("address"),
+                    conditions = item.optString("conditions"),
+                    guardianName = item.optString("guardianName"),
+                    guardianPhone = item.optString("guardianPhone")
                 )
             )
         }
@@ -370,9 +423,69 @@ class GilannaeStore(context: Context) {
             item.put("userId", profile.userId)
             item.put("passwordHash", profile.passwordHash)
             item.put("role", profile.role)
+            item.put("gender", profile.gender)
+            item.put("bloodType", profile.bloodType)
+            item.put("address", profile.address)
+            item.put("conditions", profile.conditions)
+            item.put("guardianName", profile.guardianName)
+            item.put("guardianPhone", profile.guardianPhone)
             array.put(item)
         }
         prefs.edit().putString(KEY_USERS, array.toString()).apply()
+    }
+
+    /**
+     * 내 상세정보(성별·혈액형·주소·질환·가족 연락처)를 저장합니다.
+     * 이름·생년월일·연락처도 회원가입 때와 같은 기준으로 다시 확인합니다.
+     * 아이디·비밀번호·역할은 바꾸지 않습니다.
+     */
+    fun updateProfile(
+        userId: String,
+        name: String,
+        birthDateText: String,
+        phone: String,
+        gender: String,
+        bloodType: String,
+        address: String,
+        conditions: String,
+        guardianName: String,
+        guardianPhone: String
+    ): AuthResult {
+        val target = users().firstOrNull { it.userId.equals(userId.trim(), ignoreCase = true) }
+            ?: return AuthResult.Failure("로그인 정보를 찾지 못했어요. 다시 로그인해 주세요.")
+
+        val cleanedName = name.trim()
+        val cleanedPhone = AccountInput.phoneDigits(phone)
+        if (cleanedName.isEmpty()) return AuthResult.Failure("이름을 입력해 주세요.")
+        if (cleanedName.length < 2) return AuthResult.Failure("이름을 두 글자 이상 입력해 주세요.")
+
+        val birthDate = AccountInput.parseBirthDate(birthDateText)
+            ?: return AuthResult.Failure("생년월일을 8자리로 입력해 주세요. 예: 1955-03-15 또는 19550315")
+        val today = LocalDate.now()
+        if (birthDate.isAfter(today)) return AuthResult.Failure("생년월일이 오늘보다 뒤일 수 없어요. 다시 확인해 주세요.")
+        if (birthDate.year < 1900) return AuthResult.Failure("생년월일을 다시 확인해 주세요. 1900년 이후로 입력해 주세요.")
+
+        if (cleanedPhone.isEmpty()) return AuthResult.Failure("연락처를 입력해 주세요.")
+        if (cleanedPhone.length < 9 || cleanedPhone.length > 11 || !cleanedPhone.startsWith("0")) {
+            return AuthResult.Failure("연락처를 다시 확인해 주세요. 예: 010-1234-5678")
+        }
+
+        val cleanedGender = if (gender in UserProfile.GENDERS) gender else ""
+        val cleanedBloodType = if (bloodType in UserProfile.BLOOD_TYPES) bloodType else ""
+
+        val updated = target.copy(
+            name = cleanedName,
+            birthDate = birthDate,
+            phone = AccountInput.formatPhone(cleanedPhone),
+            gender = cleanedGender,
+            bloodType = cleanedBloodType,
+            address = address.trim(),
+            conditions = conditions.trim(),
+            guardianName = guardianName.trim(),
+            guardianPhone = AccountInput.formatPhone(guardianPhone)
+        )
+        writeUsers(users().map { if (it.userId.equals(target.userId, ignoreCase = true)) updated else it })
+        return AuthResult.Success(updated)
     }
 
     // ------------------------------------------------------------ 가입자 정보
@@ -436,7 +549,16 @@ class GilannaeStore(context: Context) {
             val date = runCatching { LocalDate.parse(item.optString("prescribedDate")) }.getOrNull()
             val days = item.optInt("daysSupply", 0)
             if (name.isNotEmpty() && date != null && days > 0) {
-                result.add(Medication(name, date, days))
+                result.add(
+                    Medication(
+                        name = name,
+                        prescribedDate = date,
+                        daysSupply = days,
+                        purpose = item.optString("purpose"),
+                        dailyDoses = item.optInt("dailyDoses", 1).coerceIn(1, 3),
+                        alarmEnabled = item.optBoolean("alarmEnabled", true)
+                    )
+                )
             }
         }
         return result
@@ -451,6 +573,14 @@ class GilannaeStore(context: Context) {
 
     fun removeMedication(name: String) {
         writeMedications(medications().filter { it.name != name })
+    }
+
+    /** 복용 알림만 켜고 끕니다. (다른 정보는 그대로 둡니다) */
+    fun setMedicationAlarm(name: String, enabled: Boolean) {
+        val list = medications().map {
+            if (it.name == name) it.copy(alarmEnabled = enabled) else it
+        }
+        writeMedications(list)
     }
 
     /** 오늘 기준 3일 이하(0~3일)로 남은 약. 지난 약도 함께 알려 줍니다. */
@@ -568,6 +698,9 @@ class GilannaeStore(context: Context) {
             item.put("name", med.name)
             item.put("prescribedDate", med.prescribedDateText())
             item.put("daysSupply", med.daysSupply)
+            item.put("purpose", med.purpose)
+            item.put("dailyDoses", med.doses())
+            item.put("alarmEnabled", med.alarmEnabled)
             array.put(item)
         }
         prefs.edit().putString(KEY_MEDICATIONS, array.toString()).apply()

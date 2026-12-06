@@ -15,6 +15,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <!-- 다음 단계에서 지도·경로 API 를 붙일 때 사용 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 약 복용 알림: 기기를 다시 켜면 반복 알람이 지워지므로 부팅 알림을 받아 다시 예약합니다. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- 지도/전화 앱을 찾기 위한 패키지 가시성 -->
     <queries>
@@ -90,5 +92,18 @@
             android:name=".VoiceWakeService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- 약 복용 시간 알림 (매일 반복) + 부팅 후 알람 복구 -->
+        <receiver
+            android:name=".MedicationAlarmReceiver"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

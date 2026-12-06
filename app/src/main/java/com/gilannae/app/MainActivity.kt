@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -95,6 +96,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.Period
 import java.util.Locale
 
 private val Green = Color(0xFF287A55)
@@ -202,12 +204,77 @@ class GilannaeUiState {
     var guardianDialogBenefit by mutableStateOf<WelfareBenefit?>(null)
     var dialogGuardianName by mutableStateOf("")
     var dialogGuardianPhone by mutableStateOf("")
+
+    // ------------------------------------------- 내 상세정보 (v0.7.2)
+
+    /** 회원가입 직후 상세정보 입력으로 들어왔는지 (화면 맨 위 축하 안내) */
+    var profileEditFromSignup by mutableStateOf(false)
+    var editName by mutableStateOf("")
+    var editBirthDate by mutableStateOf("")
+    var editGender by mutableStateOf("")
+    var editBloodType by mutableStateOf("")
+    var editAddress by mutableStateOf("")
+    var editPhone by mutableStateOf("")
+    var editConditions by mutableStateOf("")
+    var editGuardianName by mutableStateOf("")
+    var editGuardianPhone by mutableStateOf("")
+    var editError by mutableStateOf("")
+
+    // ------------------------------------ 약 정보 확인·복용 알림 (v0.7.2)
+
+    /** 등록 전 확인 카드. null 이면 닫혀 있습니다. */
+    var medicationConfirm by mutableStateOf<MedicationConfirmUi?>(null)
+
+    /** 직접 입력 등록 창. null 이면 닫혀 있습니다. */
+    var medicationForm by mutableStateOf<MedicationFormUi?>(null)
+
+    /** 저장된 약을 고치는 중이면 그 약의 원래 이름 (이름을 바꾸면 예전 항목을 지웁니다) */
+    var medicationEditingName by mutableStateOf<String?>(null)
+
+    /** 복용 알림을 눌러 앱이 열렸을 때 큰 글씨로 보여 줄 안내 */
+    var medicationReminder by mutableStateOf<MedicationReminderUi?>(null)
 }
+
+/**
+ * 등록 전 확인 카드의 내용.
+ * heardAs: 음성인식이 받아 적은 그대로 (다르면 화면에 함께 보여 줍니다)
+ * editing: "이름·내용 고치기" 를 눌러 고치는 중인지
+ */
+data class MedicationConfirmUi(
+    val name: String,
+    val purpose: String,
+    val dailyDoses: Int = 1,
+    val heardAs: String = "",
+    val prescribedDate: LocalDate = LocalDate.now(),
+    val daysSupply: Int = 30,
+    val editing: Boolean = false
+)
+
+/** 직접 입력으로 약을 등록할 때 쓰는 입력값 */
+data class MedicationFormUi(
+    val name: String = "",
+    val purpose: String = "",
+    val dailyDoses: Int = 1,
+    val prescribedDate: String = LocalDate.now().toString(),
+    val daysSupply: String = "30",
+    val alarmEnabled: Boolean = true,
+    val error: String = ""
+)
+
+/** 복용 알림을 눌러 열렸을 때의 안내 */
+data class MedicationReminderUi(
+    val name: String,
+    val purpose: String,
+    val timeText: String
+)
 
 class MainActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_WOKE_BY_VOICE = "com.gilannae.app.extra.WOKE_BY_VOICE"
+
+        /** 복용 알림을 눌러 열렸을 때 받는 값 ("이름|효능|시각") */
+        const val EXTRA_MEDICATION_DOSE = MedicationAlarmReceiver.EXTRA_MEDICATION_DOSE
 
         /** 지도 앱을 아직 고르지 않았을 때 묻는 멘트 */
         private const val PREFERRED_MAP_QUESTION =
@@ -233,17 +300,31 @@ class MainActivity : ComponentActivity() {
     /** 같은 목적지·이동수단에 대해 막차 안내를 이미 읽었는지 기억 */
     private var transitWarnedFor: String? = null
 
-    /** 대화 단계: 목적지·이동수단 되묻기, 지도 앱 고르기, 병원·약 등록 슬롯 채우기 */
-    private enum class Stage { IDLE, DESTINATION, TRAVEL_MODE, PREFERRED_MAP, HOSPITAL_NAME, MED_NAME, MED_DATE, MED_DAYS }
+    /** 대화 단계: 목적지·이동수단 되묻기, 지도 앱 고르기, 병원·약 등록 슬롯 채우기, 약 확인 */
+    private enum class Stage {
+        IDLE, DESTINATION, TRAVEL_MODE, PREFERRED_MAP,
+        HOSPITAL_NAME, MED_NAME, MED_CONFIRM, MED_DATE, MED_DAYS
+    }
 
     private var stage = Stage.IDLE
     private var retryCount = 0
     private var medDraft = MedicationDraft()
 
+    /**
+     * 약 등록 도중 모아 두는 값.
+     * heardAs 는 음성인식이 받아 적은 그대로, fromDictionary 는 사전에서 찾았는지 여부입니다.
+     */
     private data class MedicationDraft(
         val name: String? = null,
         val prescribedDate: LocalDate? = null,
-        val daysSupply: Int? = null
+        val daysSupply: Int? = null,
+        val purpose: String = "",
+        val dailyDoses: Int = 1,
+        val alarmEnabled: Boolean = true,
+        val heardAs: String = "",
+        val fromDictionary: Boolean = false,
+        /** 저장된 약을 고치는 중이면 원래 이름 (저장할 때 이름이 바뀌었으면 예전 항목을 지웁니다) */
+        val originalName: String? = null
     )
 
     private val permissionLauncher =
@@ -259,6 +340,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    /** Android 13 이상에서 약 복용 알림을 띄우려면 필요한 알림 권한 */
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            ui.notice = if (granted) {
+                "약 복용 알림을 보낼 수 있어요."
+            } else {
+                "알림 권한이 없어 약 드실 시간을 알려 드리지 못해요. 설정 > 앱 > 길안내 > 알림에서 허용해 주세요."
+            }
+        }
+
     // ------------------------------------------------------------------ 생성
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -271,6 +362,9 @@ class MainActivity : ComponentActivity() {
         store.wipeLegacySampleDataIfNeeded()
         refreshSavedData()
         ui.wakeEnabled = VoiceWakeService.isEnabled(this)
+
+        // 기기를 다시 켜거나 앱을 새로 설치해 반복 알람이 지워졌을 수 있어, 앱을 열 때마다 다시 예약합니다.
+        runCatching { MedicationAlarmScheduler.scheduleAll(this) }
 
         voice = VoiceAssistantManager(this, object : VoiceAssistantManager.Listener {
             override fun onListeningChanged(listening: Boolean) {
@@ -306,6 +400,9 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_WOKE_BY_VOICE)
             startVoiceSession(withReminder = true)
         }
+        if (savedInstanceState == null) {
+            handleMedicationAlarmIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -315,6 +412,7 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_WOKE_BY_VOICE)
             startVoiceSession(withReminder = true)
         }
+        handleMedicationAlarmIntent(intent)
     }
 
     override fun onStart() {
@@ -464,8 +562,12 @@ class MainActivity : ComponentActivity() {
             }
             Stage.MED_NAME -> {
                 retryCount = 0
-                medDraft = medDraft.copy(name = raw.trim())
-                askMedicationDate()
+                handleMedicationNameSpoken(raw)
+                return
+            }
+            Stage.MED_CONFIRM -> {
+                retryCount = 0
+                handleMedicationConfirmAnswer(raw)
                 return
             }
             Stage.MED_DATE -> {
@@ -865,7 +967,278 @@ class MainActivity : ComponentActivity() {
         medDraft = MedicationDraft()
         stage = Stage.MED_NAME
         retryCount = 0
+        ui.medicationConfirm = null
         speakAndListen("등록할 약 이름을 말씀해 주세요. 삐 소리 이후에 말씀하세요.")
+    }
+
+    /**
+     * 음성으로 약 이름을 말했을 때.
+     * 바로 저장하지 않고 사전에서 찾아 확인 카드를 먼저 띄웁니다.
+     * 사전에 없거나 발음이 비슷한 약이 있으면 [MedicationDictionary] 가 보정해 줍니다.
+     */
+    private fun handleMedicationNameSpoken(raw: String) {
+        val heard = raw.trim().trim('.', ',', '?', '!').trim()
+        if (heard.isEmpty()) {
+            retryOrGiveUp(
+                prompt = "약 이름을 다시 말씀해 주세요. 예를 들어 심바스테롤, 이라고 말씀하세요. 삐 소리 이후에 말씀하세요.",
+                giveUp = "약 등록을 멈췄어요. 다시 하시려면 약 등록이라고 말씀해 주세요."
+            )
+            return
+        }
+        val match = MedicationDictionary.lookup(heard)
+        medDraft = medDraft.copy(
+            name = match?.drug?.name ?: heard,
+            purpose = match?.drug?.purpose.orEmpty(),
+            dailyDoses = 1,
+            alarmEnabled = true,
+            prescribedDate = null,
+            daysSupply = null,
+            heardAs = heard,
+            fromDictionary = match != null
+        )
+        showMedicationConfirm()
+    }
+
+    /** 확인 카드에 "맞아" / "응" 이라고 답했는지, 다른 약을 말했는지 알아듣습니다. */
+    private fun handleMedicationConfirmAnswer(raw: String) {
+        val text = raw.replace(" ", "").trim('.', ',', '?', '!', '~')
+        val yesWords = listOf("맞아", "맞아요", "맞습니다", "맞어", "응", "네", "예", "그래", "그래요", "등록", "좋아", "오케이")
+        val noWords = listOf("아니", "아니요", "아뇨", "아냐", "틀려", "틀렸", "고쳐", "고칠", "수정", "다시")
+        val yes = yesWords.any { word -> text == word || (word.length >= 2 && text.startsWith(word)) }
+        val no = noWords.any { word -> text == word || (word.length >= 2 && text.startsWith(word)) }
+        when {
+            yes -> confirmMedicationDraft()
+            no -> {
+                ui.medicationConfirm = null
+                medDraft = MedicationDraft()
+                speakOnly("알겠습니다. 약 이름을 다시 말씀해 주세요.")
+                askMedicationName()
+            }
+            else -> handleMedicationNameSpoken(raw)
+        }
+    }
+
+    /** 확인 카드에 보여 주고 읽어 줄 문장 */
+    private fun medicationConfirmSpeech(confirm: MedicationConfirmUi): String {
+        val purposeText = confirm.purpose.trim().ifBlank { "잘 모르겠습니다. 직접 적어 주세요" }
+        val head = if (confirm.heardAs.isNotBlank() && confirm.heardAs != confirm.name) {
+            "혹시 ${confirm.heardAs}라고 하셨나요? ${confirm.name} 맞으신가요?"
+        } else {
+            "${confirm.name} 맞으신가요?"
+        }
+        return "$head 효능은 ${purposeText}입니다. 복용은 하루 ${confirm.dailyDoses}번, " +
+            "${MedicationAlarmScheduler.timesText(confirm.dailyDoses)} 알림입니다. 맞으면 맞아요, 라고 말씀해 주세요."
+    }
+
+    /** 등록 전 확인 카드를 띄우고 TTS 로 읽어 줍니다. (저장은 [confirmMedicationDraft] 에서) */
+    private fun showMedicationConfirm(listenForAnswer: Boolean = true) {
+        val name = medDraft.name?.trim().orEmpty()
+        if (name.isEmpty()) {
+            askMedicationName()
+            return
+        }
+        val confirm = MedicationConfirmUi(
+            name = name,
+            purpose = medDraft.purpose.trim(),
+            dailyDoses = medDraft.dailyDoses.coerceIn(1, 3),
+            heardAs = medDraft.heardAs,
+            prescribedDate = medDraft.prescribedDate ?: LocalDate.now(),
+            daysSupply = medDraft.daysSupply?.takeIf { it > 0 } ?: 30
+        )
+        ui.medicationConfirm = confirm
+        stage = Stage.MED_CONFIRM
+        retryCount = 0
+        val speech = medicationConfirmSpeech(confirm)
+        // 음성으로 등록하던 중이면 삐 소리 뒤에 "맞아요" 라고 답할 수 있게 바로 듣습니다.
+        if (listenForAnswer) speakAndListen(speech) else speakOnly(speech)
+        // 내장 사전에 없는 약이면 식약처 e약은요도 한 번 시도합니다.
+        // (미승인·오프라인은 조용히 건너뛰고 내장 사전·직접 입력으로 이어 갑니다)
+        if (!medDraft.fromDictionary) {
+            lookupDrugInfoOnline(name)
+        }
+    }
+
+    /** 식약처 e약은요에서 효능을 찾으면 열려 있는 확인 카드에 바로 채워 넣습니다. */
+    private fun lookupDrugInfoOnline(name: String) {
+        val key = store.tagoApiKey()
+        if (key.isBlank()) return
+        uiScope.launch {
+            val result = withContext(Dispatchers.IO) { MedicationInfoApi.fetch(key, name) }
+            val drug = result.drug ?: return@launch
+            val confirm = ui.medicationConfirm ?: return@launch
+            if (confirm.editing || confirm.name != name) return@launch
+            ui.medicationConfirm = confirm.copy(purpose = drug.purpose)
+            medDraft = medDraft.copy(purpose = drug.purpose)
+            ui.notice = result.message
+        }
+    }
+
+    /** [맞아요, 등록] — 확인한 내용으로 등록을 이어 갑니다. */
+    fun confirmMedicationDraft() {
+        val confirm = ui.medicationConfirm ?: return
+        ui.medicationConfirm = null
+        // 버튼으로 "맞아요" 를 눌렀을 때 마이크가 같은 말을 다시 듣지 않게 멈춥니다.
+        voice.stopListening()
+        medDraft = medDraft.copy(
+            name = confirm.name.trim(),
+            purpose = confirm.purpose.trim(),
+            dailyDoses = confirm.dailyDoses.coerceIn(1, 3)
+        )
+        stage = Stage.IDLE
+        if (medDraft.name.isNullOrBlank()) {
+            speakOnly("약 이름을 입력해 주세요.")
+            askMedicationName()
+            return
+        }
+        if (medDraft.prescribedDate == null) {
+            askMedicationDate()
+            return
+        }
+        if ((medDraft.daysSupply ?: 0) <= 0) {
+            askMedicationDays()
+            return
+        }
+        finishMedicationRegistration()
+    }
+
+    /** [이름·내용 고치기] */
+    fun startEditingMedicationConfirm() {
+        ui.medicationConfirm = ui.medicationConfirm?.copy(editing = true)
+    }
+
+    fun updateMedicationConfirmName(value: String) {
+        ui.medicationConfirm = ui.medicationConfirm?.copy(name = value)
+    }
+
+    fun updateMedicationConfirmPurpose(value: String) {
+        ui.medicationConfirm = ui.medicationConfirm?.copy(purpose = value)
+    }
+
+    fun updateMedicationConfirmDoses(doses: Int) {
+        ui.medicationConfirm = ui.medicationConfirm?.copy(dailyDoses = doses.coerceIn(1, 3))
+    }
+
+    /** 고친 내용을 반영하고 다시 확인 카드로 돌아갑니다. (고친 이름도 사전에서 다시 찾아 봅니다) */
+    fun applyMedicationConfirmEdit() {
+        val confirm = ui.medicationConfirm ?: return
+        val name = confirm.name.trim()
+        if (name.isEmpty()) {
+            announce("약 이름을 입력해 주세요.")
+            return
+        }
+        val match = MedicationDictionary.lookup(name)
+        val purpose = if (confirm.purpose.isBlank() && match != null) match.drug.purpose else confirm.purpose.trim()
+        val updated = confirm.copy(
+            name = match?.drug?.name ?: name,
+            purpose = purpose,
+            heardAs = "",
+            editing = false
+        )
+        ui.medicationConfirm = updated
+        medDraft = medDraft.copy(
+            name = updated.name,
+            purpose = updated.purpose,
+            dailyDoses = updated.dailyDoses,
+            heardAs = "",
+            fromDictionary = match != null
+        )
+        speakOnly(medicationConfirmSpeech(updated))
+    }
+
+    fun dismissMedicationConfirm() {
+        ui.medicationConfirm = null
+        if (stage == Stage.MED_CONFIRM) {
+            stage = Stage.IDLE
+            medDraft = MedicationDraft()
+            speakOnly("약 등록을 멈췄어요. 다시 하시려면 약 등록이라고 말씀해 주세요.")
+        }
+    }
+
+    // ------------------------------------------------- 약 직접 입력 등록 (v0.7.2)
+
+    fun openMedicationForm() {
+        voice.stopListening()
+        stage = Stage.IDLE
+        medDraft = MedicationDraft()
+        ui.medicationConfirm = null
+        ui.medicationEditingName = null
+        ui.medicationForm = MedicationFormUi()
+    }
+
+    /** 저장된 약 카드의 [수정] — 지금 값을 그대로 넣어 열어 줍니다. */
+    fun editMedication(name: String) {
+        val med = store.medications().firstOrNull { it.name == name } ?: return
+        voice.stopListening()
+        stage = Stage.IDLE
+        medDraft = MedicationDraft()
+        ui.medicationConfirm = null
+        ui.medicationEditingName = med.name
+        ui.medicationForm = MedicationFormUi(
+            name = med.name,
+            purpose = med.purpose,
+            dailyDoses = med.doses(),
+            prescribedDate = med.prescribedDateText(),
+            daysSupply = med.daysSupply.toString(),
+            alarmEnabled = med.alarmEnabled
+        )
+    }
+
+    fun dismissMedicationForm() {
+        ui.medicationForm = null
+        ui.medicationEditingName = null
+    }
+
+    fun updateMedicationForm(update: (MedicationFormUi) -> MedicationFormUi) {
+        ui.medicationForm = ui.medicationForm?.let(update)
+    }
+
+    /** 직접 입력한 내용도 바로 저장하지 않고 확인 카드를 거칩니다. */
+    fun submitMedicationForm() {
+        val form = ui.medicationForm ?: return
+        val name = form.name.trim()
+        if (name.isEmpty()) {
+            ui.medicationForm = form.copy(error = "약 이름을 입력해 주세요.")
+            return
+        }
+        val date = VoiceCommandParser.parseDate(form.prescribedDate) ?: LocalDate.now()
+        val days = form.daysSupply.filter { it.isDigit() }.toIntOrNull()?.takeIf { it > 0 } ?: 30
+        val match = MedicationDictionary.lookup(name)
+        medDraft = MedicationDraft(
+            name = match?.drug?.name ?: name,
+            prescribedDate = date,
+            daysSupply = days,
+            purpose = if (form.purpose.isBlank()) match?.drug?.purpose.orEmpty() else form.purpose.trim(),
+            dailyDoses = form.dailyDoses.coerceIn(1, 3),
+            alarmEnabled = form.alarmEnabled,
+            heardAs = if (match != null && match.drug.name != name) name else "",
+            fromDictionary = match != null,
+            originalName = ui.medicationEditingName
+        )
+        ui.medicationForm = null
+        ui.medicationEditingName = null
+        // 화면에서 직접 입력했으므로 마이크를 켜지 않고 읽어 주기만 합니다.
+        showMedicationConfirm(listenForAnswer = false)
+    }
+
+    /** 약 카드의 알림 스위치 */
+    fun toggleMedicationAlarm(name: String, enabled: Boolean) {
+        val med = store.medications().firstOrNull { it.name == name } ?: return
+        store.setMedicationAlarm(name, enabled)
+        MedicationAlarmScheduler.schedule(this, med.copy(alarmEnabled = enabled))
+        if (enabled) ensureNotificationPermission(quiet = false)
+        refreshSavedData()
+        announce(
+            if (enabled) "${name} 복용 알림을 켰습니다. ${MedicationAlarmScheduler.timesText(med.doses())}에 알려 드려요."
+            else "${name} 복용 알림을 껐습니다."
+        )
+    }
+
+    /** 약 카드의 삭제 */
+    fun deleteMedication(name: String) {
+        store.removeMedication(name)
+        MedicationAlarmScheduler.cancel(this, name)
+        refreshSavedData()
+        announce("${name}${objectParticle(name)} 복용약 목록에서 지웠습니다.")
     }
 
     private fun askMedicationDate() {
@@ -885,16 +1258,20 @@ class MainActivity : ComponentActivity() {
             askMedicationName()
             return
         }
-        if (medDraft.prescribedDate == null) {
-            askMedicationDate()
-            return
+        // 발화에서 뽑은 약 이름도 사전에서 찾아 효능·발음 보정을 채웁니다.
+        if (medDraft.purpose.isBlank() && !medDraft.fromDictionary) {
+            val spoken = medDraft.name.orEmpty()
+            MedicationDictionary.lookup(spoken)?.let { match ->
+                medDraft = medDraft.copy(
+                    name = match.drug.name,
+                    purpose = match.drug.purpose,
+                    heardAs = spoken,
+                    fromDictionary = true
+                )
+            }
         }
-        val days = medDraft.daysSupply
-        if (days == null || days <= 0) {
-            askMedicationDays()
-            return
-        }
-        finishMedicationRegistration()
+        // 음성·한 번에 말한 등록 모두, 바로 저장하지 않고 사전 확인 카드를 먼저 보여 줍니다.
+        showMedicationConfirm()
     }
 
     private fun finishMedicationRegistration() {
@@ -905,15 +1282,65 @@ class MainActivity : ComponentActivity() {
             askMedicationName()
             return
         }
-        val medication = Medication(name, date, days)
+        val medication = Medication(
+            name = name,
+            prescribedDate = date,
+            daysSupply = days,
+            purpose = medDraft.purpose.trim(),
+            dailyDoses = medDraft.dailyDoses.coerceIn(1, 3),
+            alarmEnabled = medDraft.alarmEnabled
+        )
+        // 이름을 바꿔 저장하는 경우 예전 이름의 약과 알람을 지우고 새 이름으로 넣습니다.
+        val original = medDraft.originalName
+        if (!original.isNullOrBlank() && original != medication.name) {
+            store.removeMedication(original)
+            MedicationAlarmScheduler.cancel(this, original)
+        }
         store.saveMedication(medication)
+        MedicationAlarmScheduler.schedule(this, medication)
+        if (medication.alarmEnabled) ensureNotificationPermission(quiet = true)
         refreshSavedData()
         stage = Stage.IDLE
         medDraft = MedicationDraft()
 
         val left = medication.daysLeft()
         val leftText = if (left > 0) "${left}일 뒤에 떨어집니다" else "오늘 다 떨어집니다"
-        speakOnly("$name${objectParticle(name)} 등록했습니다. ${spokenDate(date)} 처방, ${days}일치라서 ${leftText}.")
+        val alarmText = if (medication.alarmEnabled) {
+            "하루 ${medication.doses()}번, ${MedicationAlarmScheduler.timesText(medication.doses())}에 알려 드립니다"
+        } else {
+            "복용 알림은 꺼 두었습니다"
+        }
+        speakOnly(
+            "$name${objectParticle(name)} 등록했습니다. ${medication.purposeText()} 때문에 드시는 약이고, " +
+                "$alarmText. ${spokenDate(date)} 처방, ${days}일치라서 ${leftText}."
+        )
+    }
+
+    /** Android 13 이상 알림 권한을 확인하고, 없으면 허용을 여쭙니다. */
+    private fun ensureNotificationPermission(quiet: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        if (quiet) ui.notice = "약 복용 알림을 받으려면 알림 권한을 허용해 주세요."
+        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    /** 복용 알림을 눌러 앱이 열렸을 때: 큰 글씨 카드 + TTS 안내 */
+    private fun handleMedicationAlarmIntent(intent: Intent?) {
+        val payload = intent?.getStringExtra(EXTRA_MEDICATION_DOSE)?.trim().orEmpty()
+        if (payload.isEmpty()) return
+        intent?.removeExtra(EXTRA_MEDICATION_DOSE)
+        val parts = payload.split("|")
+        val name = parts.getOrNull(0).orEmpty().ifBlank { "약" }
+        val purpose = parts.getOrNull(1).orEmpty()
+        val timeText = parts.getOrNull(2).orEmpty()
+        ui.medicationReminder = MedicationReminderUi(name, purpose, timeText)
+        ui.page = if (store.currentUser() != null) "health" else "home"
+        val purposeText = if (purpose.isBlank()) "" else "($purpose)"
+        speakOnly("어르신, $name$purposeText 드실 시간이에요!")
+    }
+
+    fun dismissMedicationReminder() {
+        ui.medicationReminder = null
     }
 
     // ---------------------------------------------------------------- 메뉴/화면
@@ -961,6 +1388,7 @@ class MainActivity : ComponentActivity() {
                     }
                 )
             }
+            "profile_edit" -> openProfileEdit(speak = false)
             else -> speakOnly("$label 화면을 열었습니다.")
         }
     }
@@ -1003,6 +1431,141 @@ class MainActivity : ComponentActivity() {
         }
         ui.page = "profile"
         speakOnly("내 정보 화면을 열었습니다.")
+    }
+
+    // ------------------------------------- 회원정보 입력·수정 (v0.7.2)
+
+    /**
+     * 회원정보 입력·수정 화면을 엽니다.
+     * 회원가입을 막 끝낸 경우(fromSignup)에는 상세정보를 이어서 넣도록 안내합니다.
+     */
+    fun openProfileEdit(fromSignup: Boolean = false, speak: Boolean = true) {
+        val profile = store.currentUser()
+        if (profile == null) {
+            openLogin()
+            return
+        }
+        ui.profileEditFromSignup = fromSignup
+        ui.editName = profile.name
+        ui.editBirthDate = profile.birthDateText()
+        ui.editGender = profile.gender
+        ui.editBloodType = profile.bloodType
+        ui.editAddress = profile.address
+        ui.editPhone = profile.phone
+        ui.editConditions = profile.conditions
+        ui.editGuardianName = profile.guardianName.ifBlank { family.guardianName().orEmpty() }
+        ui.editGuardianPhone = profile.guardianPhone.ifBlank { family.guardianPhone().orEmpty() }
+        ui.editError = ""
+        stage = Stage.IDLE
+        ui.page = "profile_edit"
+        if (speak) {
+            speakOnly(
+                if (fromSignup) {
+                    "${profile.name}님, 가입을 축하합니다. 혈액형, 질환, 먹고 있는 약, 주소를 입력해 두면 더 잘 챙겨 드릴 수 있어요."
+                } else {
+                    "회원정보 수정 화면을 열었습니다."
+                }
+            )
+        }
+    }
+
+    fun updateEditName(value: String) {
+        ui.editName = value
+        ui.editError = ""
+    }
+
+    /** 생년월일은 회원가입 화면처럼 숫자 8자리만 넣어도 하이픈을 넣어 줍니다. */
+    fun updateEditBirthDate(value: String) {
+        ui.editBirthDate = AccountInput.formatBirthDate(value)
+        ui.editError = ""
+    }
+
+    fun updateEditPhone(value: String) {
+        ui.editPhone = AccountInput.formatPhone(value)
+        ui.editError = ""
+    }
+
+    fun updateEditGender(value: String) {
+        ui.editGender = if (ui.editGender == value) "" else value
+    }
+
+    fun updateEditBloodType(value: String) {
+        ui.editBloodType = if (ui.editBloodType == value) "" else value
+    }
+
+    fun updateEditAddress(value: String) {
+        ui.editAddress = value
+    }
+
+    fun updateEditConditions(value: String) {
+        ui.editConditions = value
+    }
+
+    /** 질환 빠른 입력: 이미 있으면 지우고, 없으면 “, ”로 붙입니다. */
+    fun toggleEditCondition(condition: String) {
+        val current = ui.editConditions.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        if (current.contains(condition)) current.remove(condition) else current.add(condition)
+        ui.editConditions = current.joinToString(", ")
+    }
+
+    fun updateEditGuardianName(value: String) {
+        ui.editGuardianName = value
+    }
+
+    fun updateEditGuardianPhone(value: String) {
+        ui.editGuardianPhone = AccountInput.formatPhone(value)
+    }
+
+    /** 회원정보와 상세정보를 저장합니다. 가족 연락처는 가족 알림에도 같이 씁니다. */
+    fun saveProfileEdit() {
+        val profile = ui.userProfile ?: store.currentUser()
+        if (profile == null) {
+            openLogin()
+            return
+        }
+        when (
+            val result = store.updateProfile(
+                userId = profile.userId,
+                name = ui.editName,
+                birthDateText = ui.editBirthDate,
+                phone = ui.editPhone,
+                gender = ui.editGender,
+                bloodType = ui.editBloodType,
+                address = ui.editAddress,
+                conditions = ui.editConditions,
+                guardianName = ui.editGuardianName,
+                guardianPhone = ui.editGuardianPhone
+            )
+        ) {
+            is AuthResult.Failure -> {
+                ui.editError = result.message
+                announce(result.message)
+            }
+            is AuthResult.Success -> {
+                val updated = result.profile
+                if (updated.guardianPhone.isNotBlank()) {
+                    family.saveGuardian(updated.guardianName.ifBlank { "자녀" }, updated.guardianPhone)
+                }
+                store.saveBirthYear(updated.birthDate.year)
+                ui.editError = ""
+                refreshSavedData()
+                ui.guardianName = updated.guardianName
+                ui.guardianPhone = updated.guardianPhone
+                ui.profileEditFromSignup = false
+                ui.page = "profile"
+                ui.notice = "회원정보를 저장했습니다."
+                val detailText = buildString {
+                    if (updated.bloodType.isNotBlank()) append("혈액형 ${updated.bloodType}, ")
+                    if (updated.conditions.isNotBlank()) append("${updated.conditions}, ")
+                    if (ui.medications.isNotEmpty()) append("복용약 ${ui.medications.size}건, ")
+                    if (updated.address.isNotBlank()) append("주소까지, ")
+                }.trimEnd(',', ' ')
+                speakOnly(
+                    if (detailText.isBlank()) "회원정보를 저장했습니다."
+                    else "회원정보를 저장했습니다. ${detailText}를 챙겨 둘게요."
+                )
+            }
+        }
     }
 
     fun updateSignupName(value: String) {
@@ -1075,12 +1638,13 @@ class MainActivity : ComponentActivity() {
                 ui.signupPasswordConfirm = ""
                 ui.signupError = ""
                 refreshSavedData()
-                ui.page = "home"
                 ui.notice = "${profile.name}님, 가입을 환영합니다. 만 ${profile.age()}세 기준으로 혜택을 골라 드릴게요."
                 speakOnly(
                     "${profile.name}님, 가입을 축하합니다. 만 ${profile.age()}세예요. " +
-                        "받으실 수 있는 혜택을 복지 혜택 화면에서 확인해 보세요."
+                        "이제 혈액형, 질환, 먹고 있는 약, 주소를 입력해 주세요."
                 )
+                // 회원가입 직후에는 상세정보 입력으로 자연스럽게 이어집니다. (v0.7.2)
+                openProfileEdit(fromSignup = true, speak = false)
             }
         }
     }
@@ -1553,6 +2117,10 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 "health" -> HealthScreen(
                     ui = ui,
                     onRegisterMedication = activity::startMedicationRegistration,
+                    onAddMedication = activity::openMedicationForm,
+                    onEditMedication = activity::editMedication,
+                    onToggleMedicationAlarm = activity::toggleMedicationAlarm,
+                    onDeleteMedication = activity::deleteMedication,
                     onAnnounce = activity::announce,
                     onToggleFamilyLink = activity::toggleFamilyVitalsLink,
                     onTestVital = activity::testVital,
@@ -1601,9 +2169,29 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 )
                 "profile" -> ProfileScreen(
                     ui = ui,
+                    onEditProfile = { activity.openProfileEdit() },
                     onOpenSignup = activity::openSignup,
                     onOpenLogin = activity::openLogin,
                     onLogout = activity::logout,
+                    onBack = activity::goHome
+                )
+                "profile_edit" -> ProfileEditScreen(
+                    ui = ui,
+                    onNameChange = activity::updateEditName,
+                    onBirthDateChange = activity::updateEditBirthDate,
+                    onPhoneChange = activity::updateEditPhone,
+                    onGenderChange = activity::updateEditGender,
+                    onBloodTypeChange = activity::updateEditBloodType,
+                    onAddressChange = activity::updateEditAddress,
+                    onConditionsChange = activity::updateEditConditions,
+                    onToggleCondition = activity::toggleEditCondition,
+                    onGuardianNameChange = activity::updateEditGuardianName,
+                    onGuardianPhoneChange = activity::updateEditGuardianPhone,
+                    onAddMedication = activity::openMedicationForm,
+                    onEditMedication = activity::editMedication,
+                    onDeleteMedication = activity::deleteMedication,
+                    onToggleMedicationAlarm = activity::toggleMedicationAlarm,
+                    onSave = activity::saveProfileEdit,
                     onBack = activity::goHome
                 )
                 else -> HomeScreen(
@@ -1615,6 +2203,7 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onSignup = activity::openSignup,
                     onLogin = activity::openLogin,
                     onProfile = activity::openProfile,
+                    onProfileEdit = { activity.openProfileEdit() },
                     onLogout = activity::logout,
                     onFamilyLinkToggle = activity::toggleFamilyVitalsLink,
                     onChangeMapApp = activity::openMapAppPicker
@@ -1653,6 +2242,35 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 OverlayPermissionDialog(
                     onOpenSettings = activity::openOverlaySettings,
                     onDismiss = activity::dismissOverlayDialog
+                )
+            }
+
+            ui.medicationConfirm?.let { confirm ->
+                MedicationConfirmDialog(
+                    confirm = confirm,
+                    onNameChange = activity::updateMedicationConfirmName,
+                    onPurposeChange = activity::updateMedicationConfirmPurpose,
+                    onDailyDosesChange = activity::updateMedicationConfirmDoses,
+                    onStartEdit = activity::startEditingMedicationConfirm,
+                    onApplyEdit = activity::applyMedicationConfirmEdit,
+                    onConfirm = activity::confirmMedicationDraft,
+                    onDismiss = activity::dismissMedicationConfirm
+                )
+            }
+
+            ui.medicationForm?.let { form ->
+                MedicationFormDialog(
+                    form = form,
+                    onChange = activity::updateMedicationForm,
+                    onSubmit = activity::submitMedicationForm,
+                    onDismiss = activity::dismissMedicationForm
+                )
+            }
+
+            ui.medicationReminder?.let { reminder ->
+                MedicationReminderDialog(
+                    reminder = reminder,
+                    onDismiss = activity::dismissMedicationReminder
                 )
             }
         }
@@ -1724,6 +2342,7 @@ private fun HomeScreen(
     onSignup: () -> Unit,
     onLogin: () -> Unit,
     onProfile: () -> Unit,
+    onProfileEdit: () -> Unit,
     onLogout: () -> Unit,
     onFamilyLinkToggle: (Boolean) -> Unit,
     onChangeMapApp: () -> Unit
@@ -1788,6 +2407,29 @@ private fun HomeScreen(
                 color = Color.Gray
             )
             Spacer(Modifier.height(10.dp))
+        }
+
+        // 상세정보를 아직 넣지 않았으면 입력으로 이어 줍니다. (v0.7.2)
+        if (profile != null && !profile.hasDetails) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("내 상세정보 입력하기", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Green)
+                    Text(
+                        "혈액형·질환·먹고 있는 약·주소를 넣으면 약 드실 시간을 챙겨 드려요",
+                        fontSize = 14.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(onClick = onProfileEdit, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                        Text("내 상세정보(혈액형·질환·복용약·주소) 입력하기", fontSize = 16.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
         }
 
         // 선호 지도 앱 (한눈에 보고 바꿀 수 있는 작은 버튼)
@@ -2674,6 +3316,10 @@ private fun FundScreen(onAnnounce: (String) -> Unit, onBack: () -> Unit) {
 private fun HealthScreen(
     ui: GilannaeUiState,
     onRegisterMedication: () -> Unit,
+    onAddMedication: () -> Unit,
+    onEditMedication: (String) -> Unit,
+    onToggleMedicationAlarm: (String, Boolean) -> Unit,
+    onDeleteMedication: (String) -> Unit,
     onAnnounce: (String) -> Unit,
     onToggleFamilyLink: (Boolean) -> Unit,
     onTestVital: (Boolean) -> Unit,
@@ -2820,41 +3466,33 @@ private fun HealthScreen(
         Spacer(Modifier.height(16.dp))
 
         Text("복용 중인 약", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text(
+            "하루 몇 번, 무엇 때문에 먹는 약인지 큰 글씨로 보여 드려요",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
         Spacer(Modifier.height(6.dp))
         if (ui.medications.isEmpty()) {
             Text("등록된 복용약이 없어요.", fontSize = 16.sp, color = Color.Gray)
         } else {
             ui.medications.forEach { med ->
-                val urgent = med.daysLeft() <= GilannaeStore.REMIND_BEFORE_DAYS
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (urgent) AlertBg else Color.White
-                    )
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        Text(med.name, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-                        Text(
-                            "${spokenDate(med.prescribedDate)} 처방 · ${med.daysSupply}일치",
-                            fontSize = 14.sp,
-                            color = Color.DarkGray
-                        )
-                        Text(
-                            med.daysLeftText(),
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (urgent) Red else Green
-                        )
-                    }
-                }
+                MedicationManageCard(
+                    med = med,
+                    onToggleAlarm = { enabled -> onToggleMedicationAlarm(med.name, enabled) },
+                    onEdit = { onEditMedication(med.name) },
+                    onDelete = { onDeleteMedication(med.name) }
+                )
             }
         }
         Spacer(Modifier.height(8.dp))
         Button(onClick = onRegisterMedication, modifier = Modifier.fillMaxWidth().height(58.dp)) {
             Icon(Icons.Default.Medication, contentDescription = null)
             Spacer(Modifier.width(8.dp))
-            Text("복용약 등록하기", fontSize = 18.sp)
+            Text("복용약 등록하기 (말로)", fontSize = 18.sp)
+        }
+        Spacer(Modifier.height(6.dp))
+        OutlinedButton(onClick = onAddMedication, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+            Text("직접 입력해서 등록", fontSize = 17.sp)
         }
         Spacer(Modifier.height(16.dp))
 
@@ -3424,6 +4062,7 @@ private fun LoginScreen(
 @Composable
 private fun ProfileScreen(
     ui: GilannaeUiState,
+    onEditProfile: () -> Unit,
     onOpenSignup: () -> Unit,
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
@@ -3456,9 +4095,49 @@ private fun ProfileScreen(
                 InfoRow("생년월일", "${profile.birthDateText()} (만 ${profile.age()}세)")
                 InfoRow("연락처", profile.phone)
                 InfoRow("아이디", profile.userId)
+                if (profile.gender.isNotBlank()) InfoRow("성별", profile.gender)
+                if (profile.bloodType.isNotBlank()) InfoRow("혈액형", profile.bloodType)
+                if (profile.address.isNotBlank()) InfoRow("주소", profile.address)
+                if (profile.conditions.isNotBlank()) InfoRow("질환", profile.conditions)
+                if (profile.guardianPhone.isNotBlank()) {
+                    InfoRow("가족 연락처", "${profile.guardianName} ${profile.guardianPhone}".trim())
+                }
             }
         }
+        Spacer(Modifier.height(12.dp))
+
+        Button(onClick = onEditProfile, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Text(if (profile.hasDetails) "회원정보 수정" else "내 상세정보 입력하기", fontSize = 18.sp)
+        }
+        if (!profile.hasDetails) {
+            Text(
+                "혈액형·질환·먹고 있는 약·주소를 넣으면 약 드실 시간을 챙겨 드려요",
+                fontSize = 13.sp,
+                color = Color.Gray
+            )
+        }
         Spacer(Modifier.height(14.dp))
+
+        Text("먹고 있는 약", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(6.dp))
+        if (ui.medications.isEmpty()) {
+            Text("등록된 약이 없어요. 회원정보 수정에서 추가할 수 있어요.", fontSize = 15.sp, color = Color.Gray)
+        } else {
+            ui.medications.forEach { med ->
+                Card(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color.White)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                        Text(med.name, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(med.doseSummaryText(), fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                        Text("복용 알림: ${med.alarmTimesText()}", fontSize = 14.sp, color = Color.DarkGray)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
 
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -3591,8 +4270,517 @@ private fun GuardianDialog(
     )
 }
 
-// ================================================================ 화면 데이터
+// ============================================================ v0.7.2 약·회원정보 UI
 
+/** 선택하면 초록으로 바뀌는 작은 버튼 (성별·혈액형·복용 횟수 고르기) */
+@Composable
+private fun ChoiceChip(selected: Boolean, label: String, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = if (selected) Green else Color.White,
+        border = BorderStroke(1.dp, if (selected) Green else Color(0xFFBFC9C2)),
+        modifier = Modifier.padding(end = 6.dp, bottom = 4.dp)
+    ) {
+        Text(
+            label,
+            fontSize = 16.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            color = if (selected) Color.White else Ink,
+            modifier = Modifier
+                .clickable { onClick() }
+                .padding(horizontal = 14.dp, vertical = 9.dp)
+        )
+    }
+}
+
+/**
+ * 등록 전 확인 카드.
+ * 음성·직접입력 모두 이 카드를 거쳐야 저장됩니다. [이름·내용 고치기] 로 바로 고칠 수 있습니다.
+ */
+@Composable
+private fun MedicationConfirmDialog(
+    confirm: MedicationConfirmUi,
+    onNameChange: (String) -> Unit,
+    onPurposeChange: (String) -> Unit,
+    onDailyDosesChange: (Int) -> Unit,
+    onStartEdit: () -> Unit,
+    onApplyEdit: () -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                if (confirm.editing) "약 정보를 고쳐 주세요" else "💊 ${confirm.name} 맞으신가요?",
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold,
+                color = Ink
+            )
+        },
+        text = {
+            Column(Modifier.fillMaxWidth()) {
+                if (confirm.editing) {
+                    OutlinedTextField(
+                        value = confirm.name,
+                        onValueChange = onNameChange,
+                        label = { Text("약 이름") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = confirm.purpose,
+                        onValueChange = onPurposeChange,
+                        label = { Text("무엇 때문에 먹는 약인가요") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("하루 몇 번 드시나요?", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        listOf(1, 2, 3).forEach { n ->
+                            ChoiceChip(
+                                selected = confirm.dailyDoses == n,
+                                label = "${n}번",
+                                onClick = { onDailyDosesChange(n) }
+                            )
+                        }
+                    }
+                    Text(
+                        "복용 알림: ${MedicationAlarmScheduler.timesText(confirm.dailyDoses)}",
+                        fontSize = 15.sp,
+                        color = Green
+                    )
+                } else {
+                    if (confirm.heardAs.isNotBlank() && confirm.heardAs != confirm.name) {
+                        Text(
+                            "들은 말: \"${confirm.heardAs}\" → ${confirm.name}",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Green
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    Text(
+                        "· 효능: ${confirm.purpose.ifBlank { "잘 모르겠어요. 직접 적어 주세요." }}",
+                        fontSize = 19.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "· 복용: 하루 ${confirm.dailyDoses}번 (${MedicationAlarmScheduler.timesText(confirm.dailyDoses)} 알림)",
+                        fontSize = 19.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "이대로 등록할까요? 다르면 아래 '이름·내용 고치기' 를 눌러 주세요.",
+                        fontSize = 15.sp,
+                        color = Color.DarkGray
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (confirm.editing) {
+                Button(onClick = onApplyEdit) { Text("확인", fontSize = 18.sp) }
+            } else {
+                Button(onClick = onConfirm) { Text("맞아요, 등록", fontSize = 18.sp) }
+            }
+        },
+        dismissButton = {
+            if (confirm.editing) {
+                TextButton(onClick = onDismiss) { Text("취소", fontSize = 16.sp) }
+            } else {
+                TextButton(onClick = onStartEdit) { Text("이름·내용 고치기", fontSize = 16.sp) }
+            }
+        }
+    )
+}
+
+/** 직접 입력으로 약을 등록하는 창 */
+@Composable
+private fun MedicationFormDialog(
+    form: MedicationFormUi,
+    onChange: ((MedicationFormUi) -> MedicationFormUi) -> Unit,
+    onSubmit: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("약 직접 입력해서 등록", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = form.name,
+                    onValueChange = { value -> onChange { it.copy(name = value, error = "") } },
+                    label = { Text("약 이름 (예: 심바스테롤)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.purpose,
+                    onValueChange = { value -> onChange { it.copy(purpose = value) } },
+                    label = { Text("무엇 때문에 먹는 약인가요") },
+                    placeholder = { Text("예: 고지혈증·콜레스테롤 관리") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("하루 복용 횟수", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf(1, 2, 3).forEach { n ->
+                        ChoiceChip(
+                            selected = form.dailyDoses == n,
+                            label = "하루 ${n}번",
+                            onClick = { onChange { it.copy(dailyDoses = n) } }
+                        )
+                    }
+                }
+                Text(
+                    "알림 시각: ${MedicationAlarmScheduler.timesText(form.dailyDoses)}",
+                    fontSize = 15.sp,
+                    color = Green
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = form.prescribedDate,
+                    onValueChange = { value -> onChange { it.copy(prescribedDate = value) } },
+                    label = { Text("처방받은 날 (오늘, 2026-12-07)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = form.daysSupply,
+                    onValueChange = { value -> onChange { it.copy(daysSupply = value.filter { ch -> ch.isDigit() }.take(3)) } },
+                    label = { Text("며칠치인가요") },
+                    placeholder = { Text("30") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("복용 시간 알림", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text("매일 같은 시각에 알려 드립니다", fontSize = 13.sp, color = Color.Gray)
+                    }
+                    Switch(
+                        checked = form.alarmEnabled,
+                        onCheckedChange = { enabled -> onChange { it.copy(alarmEnabled = enabled) } }
+                    )
+                }
+                if (form.error.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(form.error, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Red)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onSubmit) { Text("다음 (확인)", fontSize = 18.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("취소", fontSize = 16.sp) }
+        }
+    )
+}
+
+/** 복용 알림을 눌러 열렸을 때 큰 글씨로 보여 주는 카드 */
+@Composable
+private fun MedicationReminderDialog(reminder: MedicationReminderUi, onDismiss: () -> Unit) {
+    val purposeText = if (reminder.purpose.isBlank()) "" else "(${reminder.purpose})"
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("💊 약 드실 시간이에요", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Red) },
+        text = {
+            Column(Modifier.fillMaxWidth()) {
+                Text(
+                    "어르신, ${reminder.name}$purposeText 드실 시간이에요!",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Ink
+                )
+                if (reminder.timeText.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("알림 시각: ${reminder.timeText}", fontSize = 16.sp, color = Color.DarkGray)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("잔을 준비하고 드셔 주세요.", fontSize = 17.sp, color = Ink)
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("먹었어요", fontSize = 19.sp) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("나중에", fontSize = 16.sp) }
+        }
+    )
+}
+
+/** 내 정보 화면·회원정보 수정 화면에서 쓰는 약 카드 */
+@Composable
+private fun MedicationManageCard(
+    med: Medication,
+    onToggleAlarm: (Boolean) -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val urgent = med.daysLeft() <= GilannaeStore.REMIND_BEFORE_DAYS
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = if (urgent) AlertBg else Color.White)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(14.dp)) {
+            Text(med.name, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
+            Spacer(Modifier.height(2.dp))
+            Text(med.doseSummaryText(), fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Green)
+            Text("복용 알림: ${med.alarmTimesText()}", fontSize = 15.sp, color = Color.DarkGray)
+            Text(
+                "${spokenDate(med.prescribedDate)} 처방 · ${med.daysSupply}일치 · ${med.daysLeftText()}",
+                fontSize = 14.sp,
+                color = if (urgent) Red else Color.DarkGray
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("복용 알림", fontSize = 16.sp, color = Ink)
+                Switch(checked = med.alarmEnabled, onCheckedChange = onToggleAlarm)
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onEdit) {
+                    Text("수정", fontSize = 16.sp, color = Green)
+                }
+                TextButton(onClick = onDelete) {
+                    Text("삭제", fontSize = 16.sp, color = Red)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 회원정보 입력·수정 화면 (v0.7.2).
+ * 회원가입 직후에는 이 화면으로 이어져 상세정보를 입력하고,
+ * 내 정보 화면에서도 언제든 다시 열어 고칠 수 있습니다.
+ * 먹고 있는 약은 건강관리 화면과 같은 저장소를 쓰므로 어느 쪽에서 고쳐도 함께 바뀝니다.
+ */
+@Composable
+private fun ProfileEditScreen(
+    ui: GilannaeUiState,
+    onNameChange: (String) -> Unit,
+    onBirthDateChange: (String) -> Unit,
+    onPhoneChange: (String) -> Unit,
+    onGenderChange: (String) -> Unit,
+    onBloodTypeChange: (String) -> Unit,
+    onAddressChange: (String) -> Unit,
+    onConditionsChange: (String) -> Unit,
+    onToggleCondition: (String) -> Unit,
+    onGuardianNameChange: (String) -> Unit,
+    onGuardianPhoneChange: (String) -> Unit,
+    onAddMedication: () -> Unit,
+    onEditMedication: (String) -> Unit,
+    onDeleteMedication: (String) -> Unit,
+    onToggleMedicationAlarm: (String, Boolean) -> Unit,
+    onSave: () -> Unit,
+    onBack: () -> Unit
+) {
+    val profile = ui.userProfile
+    if (profile == null) {
+        ScreenColumn(title = "회원정보", onBack = onBack) {
+            Text("로그인하면 회원정보를 입력할 수 있어요.", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        }
+        return
+    }
+
+    val birth = AccountInput.parseBirthDate(ui.editBirthDate)
+    val ageText = birth?.let { "만 ${Period.between(it, LocalDate.now()).years}세" }.orEmpty()
+
+    ScreenColumn(title = "회원정보 입력·수정", onBack = onBack) {
+        if (ui.profileEditFromSignup) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("가입을 축하합니다", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Green)
+                    Text(
+                        "내 상세정보(혈액형·질환·복용약·주소)를 입력하면 약 드실 시간도 챙겨 드려요. 지금 넣지 않아도 내 정보에서 언제든 입력할 수 있어요.",
+                        fontSize = 16.sp,
+                        color = Ink
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+
+        Text("기본 정보", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = ui.editName,
+            onValueChange = onNameChange,
+            label = { Text("이름") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ui.editBirthDate,
+            onValueChange = onBirthDateChange,
+            label = { Text("생년월일 (예: 1955-03-15)") },
+            placeholder = { Text("19550315") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            if (ageText.isNotBlank()) "$ageText (생일이 지나야 한 살 더 먹어요)" else "숫자 8자리만 넣어도 하이픈을 넣어 드려요",
+            fontSize = 14.sp,
+            fontWeight = if (ageText.isNotBlank()) FontWeight.Bold else FontWeight.Normal,
+            color = if (ageText.isNotBlank()) Green else Color.Gray
+        )
+
+        Spacer(Modifier.height(12.dp))
+        Text("성별", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            UserProfile.GENDERS.forEach { gender ->
+                ChoiceChip(
+                    selected = ui.editGender == gender,
+                    label = gender,
+                    onClick = { onGenderChange(gender) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        Text("혈액형", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            UserProfile.BLOOD_TYPES.forEach { type ->
+                ChoiceChip(
+                    selected = ui.editBloodType == type,
+                    label = type,
+                    onClick = { onBloodTypeChange(type) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ui.editAddress,
+            onValueChange = onAddressChange,
+            label = { Text("주소") },
+            placeholder = { Text("예: 부천시 원미구 중동") },
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ui.editPhone,
+            onValueChange = onPhoneChange,
+            label = { Text("전화번호") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Text("질환 정보", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("갖고 계신 병을 골라 주세요. 여러 개를 고를 수 있어요.", fontSize = 14.sp, color = Color.Gray)
+        Row(Modifier.horizontalScroll(rememberScrollState())) {
+            UserProfile.COMMON_CONDITIONS.forEach { condition ->
+                val selected = ui.editConditions.split(",").map { it.trim() }.contains(condition)
+                ChoiceChip(
+                    selected = selected,
+                    label = condition,
+                    onClick = { onToggleCondition(condition) }
+                )
+            }
+        }
+        OutlinedTextField(
+            value = ui.editConditions,
+            onValueChange = onConditionsChange,
+            label = { Text("질환 정보 (예: 고혈압, 고지혈증)") },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Text("가족 연락처 (선택)", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("이상 수치·미수령 혜택을 알릴 때 씁니다", fontSize = 14.sp, color = Color.Gray)
+        Spacer(Modifier.height(6.dp))
+        OutlinedTextField(
+            value = ui.editGuardianName,
+            onValueChange = onGuardianNameChange,
+            label = { Text("자녀·가족 이름") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = ui.editGuardianPhone,
+            onValueChange = onGuardianPhoneChange,
+            label = { Text("자녀·가족 전화번호") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(18.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("먹고 있는 약", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Text("건강관리 화면의 복용약과 같은 목록이에요", fontSize = 14.sp, color = Color.Gray)
+            }
+            Text("${ui.medications.size}건", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Green)
+        }
+        Spacer(Modifier.height(8.dp))
+        if (ui.medications.isEmpty()) {
+            Text("등록된 약이 없어요. 아래 버튼으로 추가해 주세요.", fontSize = 16.sp, color = Color.Gray)
+        } else {
+            ui.medications.forEach { med ->
+                MedicationManageCard(
+                    med = med,
+                    onToggleAlarm = { enabled -> onToggleMedicationAlarm(med.name, enabled) },
+                    onEdit = { onEditMedication(med.name) },
+                    onDelete = { onDeleteMedication(med.name) }
+                )
+            }
+        }
+        OutlinedButton(onClick = onAddMedication, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            Icon(Icons.Default.Medication, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text("약 추가하기", fontSize = 18.sp)
+        }
+
+        if (ui.editError.isNotBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
+            ) {
+                Text(
+                    ui.editError,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Red,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onSave, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+            Text("저장하기", fontSize = 20.sp)
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "회원정보는 이 기기에만 저장되고 밖으로 보내지 않습니다.",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
+    }
+}
+
+// ================================================================ 화면 데이터
 private val quickPlaces = listOf("부천역", "부천시청", "순천향대 부천병원", "역곡역", "부천 중앙공원")
 
 private data class ScheduleItem(val title: String, val place: String, val time: String)

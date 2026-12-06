@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 알림 작은 아이콘: 알약(캡슐) 모양. 알림 아이콘은 단색으로만 그려집니다. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M4.22,11.29l7.07,-7.07a4.5,4.5 0,0 1,6.36 6.36l-7.07,7.07a4.5,4.5 0,0 1,-6.36 -6.36zM9.17,6.34l-3.54,3.54a2.5,2.5 0,0 0,3.54 3.54l3.54,-3.54a2.5,2.5 0,0 0,-3.54 -3.54z" />
+</vector>

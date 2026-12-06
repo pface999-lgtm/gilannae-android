@@ -27,8 +27,8 @@ android {
         applicationId = "com.gilannae.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.7.1"
+        versionCode = 9
+        versionName = "0.7.2"
 
         buildConfigField("String", "TAGO_API_KEY", "\"$tagoApiKey\"")
         buildConfigField("String", "TAGO_CITY_CODE", "\"31050\"")
@@ -58,4 +58,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.9")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // 순수 Kotlin 로직(약 이름 발음 보정 등) JVM 단위 테스트
+    testImplementation("junit:junit:4.13.2")
 }
