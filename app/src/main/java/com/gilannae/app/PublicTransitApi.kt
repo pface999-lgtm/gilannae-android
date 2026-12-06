@@ -1,6 +1,7 @@
 package com.gilannae.app
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.net.HttpURLConnection
@@ -129,14 +130,7 @@ data class BusStopArrivals(
     val earliestMinutes: Int? get() = routes.mapNotNull { it.first.minutes }.minOrNull()
 
     val lastSoonText: String
-        get() {
-            val earliest = earliestMinutes
-            return when {
-                routes.isEmpty() -> "지금은 오는 버스가 없어요. 막차가 지났을 수 있어요"
-                earliest != null && earliest <= PublicTransitApi.LAST_SOON_MINUTES -> "오늘 마지막 버스일 수 있어요"
-                else -> ""
-            }
-        }
+        get() = if (routes.isEmpty()) "지금은 오는 버스가 없어요. 막차가 지났을 수 있어요" else ""
 }
 
 /** 실시간 정보 조회 결과. 실패해도 앱이 멈추지 않도록 문구로 돌려줍니다. */
@@ -377,12 +371,12 @@ class PublicTransitApi(private val apiKey: String) {
         else -> MSG_UNKNOWN
     }
 
-    /** body.items 의 item 목록 (없으면 빈 목록). item 이 하나면 객체로 옵니다. */
+    /** body.items 의 item 목록 (없으면 빈 목록). item 이 하나면 객체, 여러 개면 배열로 옵니다. */
     private fun items(response: JSONObject): List<JSONObject> {
         val items = response.optJSONObject("body")?.opt("items") ?: return emptyList()
         if (items is JSONObject) {
-            val item = items.opt("item") ?: return emptyList()
-            return when (item) {
+            return when (val item = items.opt("item")) {
+                is JSONArray -> (0 until item.length()).mapNotNull { item.optJSONObject(it) }
                 is JSONObject -> listOf(item)
                 else -> emptyList()
             }
@@ -392,26 +386,28 @@ class PublicTransitApi(private val apiKey: String) {
 
     // --------------------------------------------------------------- 지하철
 
-    /** 키워드로 지하철역 찾기. 실패해도 예외 대신 빈 목록을 돌려줍니다. */
-    fun searchSubwayStations(keyword: String): List<SubwayStation> {
-        if (!hasKey()) return emptyList()
-        return runCatching {
-            val response = getJson(
-                "SubwayInfo/GetKwrdFndSubwaySttnList",
-                listOf(
-                    "_type" to "json",
-                    "subwayStationName" to keyword,
-                    "numOfRows" to "20",
-                    "pageNo" to "1"
-                )
+    /** 키워드로 지하철역 찾기. 실패하면 빈 목록을 돌려줍니다(화면에서 쓰기 편하게). */
+    fun searchSubwayStations(keyword: String): List<SubwayStation> =
+        runCatching { findStations(keyword) }.getOrDefault(emptyList())
+
+    /** 키워드로 지하철역 찾기. 인증키·서비스 오류는 그대로 올려 보냅니다. */
+    private fun findStations(keyword: String): List<SubwayStation> {
+        if (!hasKey()) throw TransitApiException(MSG_NO_KEY)
+        val response = getJson(
+            "SubwayInfo/GetKwrdFndSubwaySttnList",
+            listOf(
+                "_type" to "json",
+                "subwayStationName" to keyword,
+                "numOfRows" to "20",
+                "pageNo" to "1"
             )
-            items(response).mapNotNull { item ->
-                val id = item.optString("subwayStationId").trim()
-                val name = item.optString("subwayStationName").trim()
-                if (id.isEmpty() || name.isEmpty()) return@mapNotNull null
-                SubwayStation(id = id, name = name, line = item.optString("subwayRouteName").trim())
-            }
-        }.getOrDefault(emptyList())
+        )
+        return items(response).mapNotNull { item ->
+            val id = item.optString("subwayStationId").trim()
+            val name = item.optString("subwayStationName").trim()
+            if (id.isEmpty() || name.isEmpty()) return@mapNotNull null
+            SubwayStation(id = id, name = name, line = item.optString("subwayRouteName").trim())
+        }
     }
 
     /** 목적지 이름에서 가장 알맞은 지하철역 한 곳을 고릅니다. */
@@ -423,7 +419,7 @@ class PublicTransitApi(private val apiKey: String) {
         val keyword = alias ?: normalized.removeSuffix("역")
         if (keyword.isEmpty()) return null
 
-        val stations = searchSubwayStations(keyword)
+        val stations = findStations(keyword)
         if (stations.isEmpty()) return null
         return stations.firstOrNull { it.name == keyword || it.name == "${keyword}역" }
             ?: stations.firstOrNull { it.name.startsWith(keyword) }
