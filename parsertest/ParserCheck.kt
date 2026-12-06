@@ -82,6 +82,15 @@ fun main() {
         VoiceCommand.RegisterMedication("혈압약", today, 30)
     )
 
+
+    // ------------------------------------------------ 메뉴 균형·기타
+    expect("복지 혜택 보여줘", VoiceCommand.OpenPage("benefits", "복지 혜택"))
+    expect("긴급 도움", VoiceCommand.OpenPage("emergency", "긴급 도움"))
+    expect("로그인", VoiceCommand.OpenPage("login", "로그인"))
+    expect("부천역 버스", VoiceCommand.FindRoute("부천역", TravelMode.BUS))
+    expect("평택대학교 도보", VoiceCommand.FindRoute("평택대학교", TravelMode.WALK))
+    expect("부천역까지", VoiceCommand.DestinationOnly("부천역"))
+
     // ------------------------------------------------ 지도 앱·종료
     expect("네이버 지도", VoiceCommand.SelectMapApp(com.gilannae.app.PreferredMapApp.NAVER))
     expect("티맵으로 바꿔줘", VoiceCommand.SelectMapApp(com.gilannae.app.PreferredMapApp.TMAP))
