@@ -14,6 +14,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 안내 멘트(TTS) → 삐 소리(ToneGenerator) → 사용자 발화(SpeechRecognizer) 를 한 곳에서 처리합니다.
@@ -119,6 +120,24 @@ class VoiceAssistantManager(
         if (result == TextToSpeech.ERROR) {
             fallbackSpeak(text)
         }
+    }
+
+    /**
+     * 멘트를 읽은 뒤 [thenAction] 을 반드시 한 번 실행합니다.
+     * - TTS 가 준비되지 않은 기기: fallbackSpeak 이 끝난 뒤 실행
+     * - 이미 종료된 상태: 곧바로 실행
+     * - TTS 엔진이 onDone 을 주지 않는 경우: 안전 시간이 지나면 실행
+     * 지도 앱 자동 실행처럼 "멘트 뒤에 반드시 이어져야 하는 동작"에 씨니다.
+     */
+    fun speakThen(text: String, thenAction: () -> Unit) {
+        val fired = AtomicBoolean(false)
+        val run = { if (fired.compareAndSet(false, true)) thenAction() }
+        if (released) {
+            run()
+            return
+        }
+        speak(text, run)
+        mainHandler.postDelayed(run, text.length * 160L + 4000L)
     }
 
     /** 멘트 낭독이 끝난 직후 삐 소리를 내고 곧바로 사용자 발화를 받습니다. */

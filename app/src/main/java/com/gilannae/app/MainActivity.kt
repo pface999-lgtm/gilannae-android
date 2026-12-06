@@ -440,7 +440,10 @@ class MainActivity : ComponentActivity() {
         ui.page = "route"
         stage = Stage.IDLE
         retryCount = 0
-        speakOnly("${destination}까지 ${spokenModeLabel(mode)} 가는 길을 안내합니다. 화면을 확인해 주세요.")
+        val guide = "${destination}까지 ${spokenModeLabel(mode)} 가는 길을 안내합니다. 지도 앱을 엽니다."
+        // 안내 멘트를 읽은 직후 실제 지도 앱을 자동으로 실행합니다.
+        // TTS 를 쓸 수 없는 기기에서도 speakThen 이 fallbackSpeak/즉시 실행으로 이어 줍니다.
+        voice.speakThen(guide) { openMap(destination, mode) }
     }
 
     fun changeMode(mode: TravelMode) {
@@ -747,11 +750,31 @@ class MainActivity : ComponentActivity() {
 
     // ---------------------------------------------------------------- 외부 앱
 
-    fun openMap(destination: String) {
-        val uri = Uri.parse("geo:0,0?q=" + Uri.encode(destination))
-        val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val opened = runCatching { startActivity(intent) }.isSuccess
-        if (!opened) announce("지도 앱을 찾지 못했어요.")
+    /**
+     * 설치된 지도 앱을 찾아 실행합니다.
+     * 네이버지도 경로(도보/대중교통) → 네이버지도 검색 → 카카오맵 → 구글·기본 지도 순으로 시도하고,
+     * 모두 안 되면 앱 안의 경로 화면에 그대로 마물며 안내 문구만 띄웁니다.
+     */
+    fun openMap(destination: String, mode: TravelMode) {
+        val encoded = Uri.encode(destination)
+        val appName = Uri.encode(packageName)
+        val candidates = buildList {
+            when (mode) {
+                TravelMode.WALK -> add("nmap://route/walk?dname=$encoded&appname=$appName")
+                TravelMode.TRANSIT, TravelMode.BUS, TravelMode.SUBWAY ->
+                    add("nmap://route/public?dname=$encoded&appname=$appName")
+            }
+            add("nmap://search?query=$encoded&appname=$appName")
+            add("kakaomap://search?q=$encoded")
+            add("geo:0,0?q=$encoded")
+        }
+        for (raw in candidates) {
+            val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: continue
+            val intent = Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent.resolveActivity(packageManager) == null) continue
+            if (runCatching { startActivity(intent) }.isSuccess) return
+        }
+        announce("지도 앱을 찾지 못했어요. 화면의 경로 안내를 확인해 주세요.")
     }
 
     fun dial(number: String) {
@@ -815,7 +838,7 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     ui = ui,
                     onModeChange = activity::changeMode,
                     onSpeakAgain = { activity.startVoiceSession() },
-                    onOpenMap = { activity.openMap(ui.destination) },
+                    onOpenMap = { activity.openMap(ui.destination, ui.mode) },
                     onBack = activity::goHome
                 )
                 "navigation" -> NavigationScreen(
@@ -1332,7 +1355,7 @@ private fun RouteScreen(
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            "표시된 경로는 예시입니다. 실제 경로는 지도·경로 API(카카오내비, T map 등) 연동 후 표시됩니다.",
+            "표시된 경로는 예시입니다. 실제 길은 지도 앱에서 확인해 주세요.",
             fontSize = 13.sp,
             color = Color.Gray
         )

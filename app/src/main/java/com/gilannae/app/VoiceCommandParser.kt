@@ -51,6 +51,7 @@ sealed interface VoiceCommand {
  * 자연어 명령 파서.
  *
  * - 원샷:  "부천역까지 도보로 안내해줘" → FindRoute("부천역", WALK)
+ * - 원샷(임의 목적지): "역곡역까지 버스로 안내해줘", "부천 중앙공원 가는 길" → 어떤 목적지든 목적지로 추출
  * - 목적지만: "부천역" → DestinationOnly("부천역")
  * - 이동수단만: "대중교통" → ModeOnly(TRANSIT)
  * - 병원 등록: "자주 가는 병원 등록" / "순천향대 병원 자주 가는 병원으로 등록해줘"
@@ -110,7 +111,14 @@ object VoiceCommandParser {
         "좀", "제발", "지금", "여기서", "거기서", "나는", "내가", "저는", "제가", "우리",
         "가", "나", "가는", "갈", "가고", "길", "방법", "경로", "안내", "방향", "쪽",
         "까지", "으로", "로", "에", "에서", "부터", "하고", "해줘", "주세요", "부탁",
-        "갈까요", "가실까요", "갈래", "좀요", "네", "예", "응"
+        "갈까요", "가실까요", "갈래", "좀요", "네", "예", "응",
+        // "안내해 주세요"처럼 띄어 말해졌을 때 남는 꼬리
+        "해", "줘", "주", "줄", "줄래", "해줄래", "해주라", "주라", "줌", "할래", "해봐"
+    )
+
+    /** 목적지가 아니라 이동수단을 말한 토큰. "버스나", "지하철로" 같은 형태를 걸러 냅니다. */
+    private val modeTokenPattern = Regex(
+        "^(대중교통|버스|지하철|전철|도보|걸어서|걸어)(이나|나|랑|와|과|으로|로)?$"
     )
 
     private val particles = listOf(
@@ -174,8 +182,11 @@ object VoiceCommandParser {
 
         val mode = detectMode(text)
         val compact = text.replace(" ", "")
-        val routeIntent = destinationMarkers.any { compact.contains(it) } ||
-            text.contains("가줘") || text.contains("안내") || text.contains("찾아")
+        // "까지", "가는", "갈" 같은 목적지 표지가 있으면 목적지 발화로 봅니다.
+        // (메뉴 발화에 "안내해줘"가 섞인 경우와 구분하려고 표지 유무를 따로 둡니다.)
+        val hasDestinationMarker = destinationMarkers.any { compact.contains(it) } ||
+            text.contains("가줘") || text.contains("찾아")
+        val routeIntent = hasDestinationMarker || text.contains("안내")
 
         // 3) "병원 가는 길" → 등록된 병원 우선
         if (text.contains("병원") && routeIntent) {
@@ -183,7 +194,7 @@ object VoiceCommandParser {
         }
 
         // 4) 메뉴 명령 (목적지 표지·이동수단이 함께 있으면 경로 명령으로 본다)
-        if (mode == null && !routeIntent) {
+        if (mode == null && !hasDestinationMarker) {
             // 워치·스마트링 혈압·맥박 확인 → 건강관리 화면
             if (isHealthCheck(text, compact)) {
                 return VoiceCommand.OpenPage("health", "건강관리")
@@ -274,6 +285,16 @@ object VoiceCommandParser {
 
     private fun detectMode(text: String): TravelMode? {
         val compact = text.replace(" ", "")
+        // "대중교통", "버스나 지하철" 처럼 여러 수단을 함께 말한 경우를 먼저 봅니다.
+        modes.firstOrNull { it.first.length >= 4 && compact.contains(it.first) }?.let { return it.second }
+        // 띄어 말한 경우에는 낱말 단위로 찾습니다.
+        // ("부천버스터미널까지 도보로" 처럼 목적지 안에 "버스"가 들어 있어도 도보로 인식)
+        for (token in text.split(" ")) {
+            val word = stripParticles(token).replace(" ", "")
+            if (word.isEmpty()) continue
+            modes.firstOrNull { it.first == word || it.first + "로" == word || it.first + "으로" == word }
+                ?.let { return it.second }
+        }
         return modes.firstOrNull { compact.contains(it.first) }?.second
     }
 
@@ -286,13 +307,19 @@ object VoiceCommandParser {
 
     private fun extractDestination(text: String): String {
         var work = text
-        for (phrase in requestPhrases) work = work.replace(phrase, " ")
-        for ((keyword, _) in modes) work = work.replace(keyword, " ")
+        // 긴 표현부터 지워야 "가는 길"이 " 길 "으로 남지 않습니다.
+        for (phrase in requestPhrases.sortedByDescending { it.length }) work = work.replace(phrase, " ")
 
         val tokens = work.split(" ").map { it.trim() }.filter { it.isNotEmpty() }
         val cleaned = tokens.mapNotNull { token ->
-            val stripped = stripParticles(token)
-            if (stripped.isBlank() || stripped in fillerTokens) null else stripped
+            // "부천역까지도보로"처럼 붙여 말해 한 토큰에 목적지와 표지가 섞인 경우 목적지까지만 쓴다.
+            val cut = token.indexOf("까지")
+            val base = if (cut > 0 && cut + 2 < token.length) token.substring(0, cut) else token
+            val stripped = stripParticles(base)
+            if (stripped.isBlank()) return@mapNotNull null
+            if (stripped in fillerTokens) return@mapNotNull null
+            if (modeTokenPattern.matches(stripped.replace(" ", ""))) return@mapNotNull null
+            stripped
         }
         return cleaned.joinToString(" ").trim()
     }
