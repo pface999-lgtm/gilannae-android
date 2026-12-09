@@ -17,6 +17,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 약 복용 알림: 기기를 다시 켜면 반복 알람이 지워지므로 부팅 알림을 받아 다시 예약합니다. -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- v0.8.1 가족에게 택시를 부탁할 때 현재 위치를 함께 적기 위해 (거부하면 목적지만 적습니다) -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <!-- 지도/전화 앱을 찾기 위한 패키지 가시성 -->
     <queries>

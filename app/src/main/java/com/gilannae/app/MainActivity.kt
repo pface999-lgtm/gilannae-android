@@ -1,9 +1,12 @@
 package com.gilannae.app
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Geocoder
+import android.location.LocationManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -92,6 +95,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -127,6 +131,9 @@ private val AlertBg = Color(0xFFFFF3E0)
 /** 화면 상태. Activity 가 값을 바꾸면 Compose 가 다시 그립니다. */
 class GilannaeUiState {
     var page by mutableStateOf("home")
+
+    /** 지금 열린 대분류 화면 안에서 고른 소분류 탭 (예: health → meds / ocr / vitals / checkup) */
+    var pageTab by mutableStateOf("")
 
     // ---------------------------------------------- 회원가입·로그인 (v0.7.0)
 
@@ -263,6 +270,9 @@ class GilannaeUiState {
 
     /** 뒤로가기 버튼으로 돌아갈 화면 기록 (예: route → navigation → home) */
     var pageHistory by mutableStateOf<List<String>>(emptyList())
+
+    /** 알림 요약 카드를 펼쳐 둔 상태 (홈 배너·혜택 카드) */
+    var expandedReminders by mutableStateOf<Set<String>>(emptySet())
 
     /** 최근 다녀온 곳 (최근 것이 앞, 최대 10개) */
     var recentPlaces by mutableStateOf<List<String>>(emptyList())
@@ -524,6 +534,16 @@ class MainActivity : ComponentActivity() {
             } else {
                 "알림 권한이 없어 약 드실 시간을 알려 드리지 못해요. 설정 > 앱 > 길안내 > 알림에서 허용해 주세요."
             }
+        }
+
+    /** 가족에게 택시 부탁 문자를 보내기 전에 현재 위치를 함께 적으려고 권한을 여쭙습니다. */
+    private var pendingTaxiFamilyRequest = false
+
+    private val locationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+            val pending = pendingTaxiFamilyRequest
+            pendingTaxiFamilyRequest = false
+            if (pending) openFamilyTaxiMessage()
         }
 
     /** 처방전·약 봉투 사진 찍기 (v0.8.0) */
@@ -1160,6 +1180,7 @@ class MainActivity : ComponentActivity() {
 
     fun goHome() {
         ui.page = "home"
+        ui.pageTab = ""
         ui.pageHistory = emptyList()
         stage = Stage.IDLE
         voice.stopListening()
@@ -1829,6 +1850,7 @@ class MainActivity : ComponentActivity() {
         val timeText = parts.getOrNull(2).orEmpty()
         ui.medicationReminder = MedicationReminderUi(name, purpose, timeText)
         ui.page = if (store.currentUser() != null) "health" else "home"
+        ui.pageTab = if (store.currentUser() != null) "meds" else ""
         val purposeText = if (purpose.isBlank()) "" else "($purpose)"
         speakOnly("어르신, $name$purposeText 드실 시간이에요!")
     }
@@ -1839,6 +1861,33 @@ class MainActivity : ComponentActivity() {
 
     // ============================================================ v0.8.0 뒤로가기
 
+    // ================================================== v0.8.1 대분류 → 소분류 탭
+
+    /** 대분류 화면 하나에 속한 소분류 탭 */
+    data class PageTab(val key: String, val label: String)
+
+    private val pageTabs: Map<String, List<PageTab>> = mapOf(
+        "navigation" to listOf(PageTab("route", "길찾기"), PageTab("taxi", "택시 부르기")),
+        "health" to listOf(
+            PageTab("meds", "복용약"),
+            PageTab("ocr", "처방전 사진"),
+            PageTab("vitals", "혈압·맥박"),
+            PageTab("checkup", "검진·예방접종")
+        ),
+        "schedule" to listOf(PageTab("mine", "내 일정"), PageTab("pet", "반려동물 병원")),
+        "benefits" to listOf(PageTab("list", "받을 수 있는 혜택"), PageTab("family", "가족에게 알림")),
+        "family" to listOf(PageTab("chat", "가족 단톡방"), PageTab("fund", "가족 공금")),
+        "profile" to listOf(PageTab("me", "회원정보"), PageTab("widget", "위젯·측면버튼 안내"))
+    )
+
+    fun tabsOf(page: String): List<PageTab> = pageTabs[page].orEmpty()
+
+    fun defaultTabOf(page: String): String = pageTabs[page]?.firstOrNull()?.key.orEmpty()
+
+    fun selectTab(key: String) {
+        ui.pageTab = key
+    }
+
     /**
      * 화면을 이동할 때 지나온 화면을 쌓아 둡니다.
      * 그래서 뒤로가기 버튼을 누르면 앱이 꺼지지 않고 전 단계로 돌아갑니다.
@@ -1848,6 +1897,7 @@ class MainActivity : ComponentActivity() {
         if (ui.page == page) return
         ui.pageHistory = ui.pageHistory + ui.page
         ui.page = page
+        ui.pageTab = defaultTabOf(page)
     }
 
     /**
@@ -1860,10 +1910,19 @@ class MainActivity : ComponentActivity() {
     fun handleBackPressed() {
         if (closeTopWindow()) return
 
+        // 대분류 화면 안에서 다른 소분류를 보고 있었다면 먼저 첫 소분류로 돌아갑니다.
+        val defaultTab = defaultTabOf(ui.page)
+        if (defaultTab.isNotEmpty() && ui.pageTab != defaultTab) {
+            ui.pageTab = defaultTab
+            stage = Stage.IDLE
+            voice.stopListening()
+            return
+        }
         if (ui.pageHistory.isNotEmpty()) {
             val previous = ui.pageHistory.last()
             ui.pageHistory = ui.pageHistory.dropLast(1)
             ui.page = previous
+            ui.pageTab = defaultTabOf(previous)
             stage = Stage.IDLE
             voice.stopListening()
             return
@@ -1951,17 +2010,51 @@ class MainActivity : ComponentActivity() {
 
     // =========================================================== v0.8.0 가족 단톡방
 
-    /** "💬 가족 단톡방 연결" — 링크가 있으면 바로 열고, 없으면 설정 창을 엽니다. */
+    /**
+     * "💬 가족 카톡 열기" — 저장된 오픈채팅 링크가 있으면 그 방으로 바로 가고,
+     * 링크가 없으면(일반 단톡방) 링크 입력창을 띄우지 않고 카카오톡 앱을 바로 엽니다.
+     */
     fun openFamilyChat() {
-        val url = store.familyChatUrl()
-        if (url != null && launchUri(url)) {
+        ui.familyChatDialogOpen = false
+        val url = store.familyChatUrl()?.trim().orEmpty()
+        if (url.isNotEmpty() && launchUri(url)) {
             ui.notice = "가족 단톡방을 열었어요."
             return
         }
-        if (url != null) ui.notice = "저장된 링크를 열지 못했어요. 링크를 다시 확인해 주세요."
-        ui.familyChatDraft = url.orEmpty()
+        if (openKakaoTalk()) {
+            ui.notice = if (url.isEmpty()) {
+                "카카오톡을 열었어요. 가족방을 골라 주세요."
+            } else {
+                "저장된 링크를 열지 못해 카카오톡을 열었어요. 가족방을 골라 주세요."
+            }
+            return
+        }
+        val message = "카카오톡이 설치되어 있지 않아요. 오픈채팅 링크를 설정해 주세요."
+        ui.notice = message
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        announce(message)
+    }
+
+    /** 카카오톡 앱을 실행합니다. (설치되어 있지 않으면 false) */
+    private fun openKakaoTalk(): Boolean {
+        if (!isAppInstalled("com.kakao.talk")) return false
+        val launch = packageManager.getLaunchIntentForPackage("com.kakao.talk") ?: return false
+        return runCatching { startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+    }
+
+    /** "오픈채팅 링크 설정(선택)" — 오픈채팅방 링크를 넣고 지우는 작은 설정 창을 엽니다. */
+    fun openFamilyChatSettings() {
+        ui.familyChatDraft = store.familyChatUrl().orEmpty()
         ui.familyChatDialogOpen = true
-        speakOnly("가족 오픈체팅방 링크를 넣어 두시면 다음부터는 한 번에 열 수 있어요.")
+    }
+
+    /** 알림 요약 카드를 눌렀을 때 펼치거나 접습니다. */
+    fun toggleExpandedReminder(id: String) {
+        ui.expandedReminders = if (ui.expandedReminders.contains(id)) {
+            ui.expandedReminders - id
+        } else {
+            ui.expandedReminders + id
+        }
     }
 
     fun updateFamilyChatDraft(value: String) {
@@ -2079,6 +2172,77 @@ class MainActivity : ComponentActivity() {
         ui.taxiDialogOpen = false
         dial(number)
     }
+
+    /**
+     * "👨‍👩‍👧 가족에게 택시 불러달라고 하기" (v0.8.1)
+     * 등록된 가족 연락처로 문자를 열고, 연락처가 없으면 카카오톡·공유 창으로 넘깁니다.
+     * 위치 권한이 있으면 지금 위치를 함께 적고, 없으면 목적지만 적습니다.
+     */
+    fun requestTaxiFromFamily() {
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            openFamilyTaxiMessage()
+            return
+        }
+        pendingTaxiFamilyRequest = true
+        locationPermissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION))
+    }
+
+    /** 가족에게 보낼 택시 부탁 문구를 만들고 문자·카톡을 엽니다. */
+    private fun openFamilyTaxiMessage() {
+        val destination = ui.taxiDestination.trim().ifBlank { ui.destination.trim() }
+        val where = destination.ifBlank { "현재 위치" }
+        val name = store.currentUser()?.name ?: "어르신"
+        val message = StringBuilder(
+            "[길안내] ${name}님이 ${where} 쪽으로 택시가 필요합니다. 대신 호출해 주세요!"
+        )
+        lastKnownLocationText()?.let { location ->
+            message.append("\n현재 위치: ").append(location)
+        }
+
+        val phone = AccountInput.phoneDigits(ui.guardianPhone.ifBlank { family.guardianPhone().orEmpty() })
+        if (phone.isNotBlank()) {
+            val sms = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:$phone")).apply {
+                putExtra("sms_body", message.toString())
+            }
+            if (runCatching { startActivity(sms) }.isSuccess) {
+                ui.taxiDialogOpen = false
+                ui.notice = "가족에게 보낼 문자를 열었어요. 보내기를 눌러 주세요."
+                return
+            }
+        }
+
+        val share = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, message.toString())
+        }
+        val opened = if (isAppInstalled("com.kakao.talk")) {
+            runCatching { startActivity(Intent(share).setPackage("com.kakao.talk")) }.isSuccess
+        } else {
+            runCatching { startActivity(Intent.createChooser(share, "가족에게 택시 부탁 보내기")) }.isSuccess
+        }
+        if (opened) {
+            ui.taxiDialogOpen = false
+            ui.notice = "가족에게 보낼 곳을 골라 주세요."
+        } else {
+            announce("문자나 카톡을 열지 못했어요. 가족 연락처를 등록해 주세요.")
+        }
+    }
+
+    /** 기기에 마지막으로 기록된 현재 위치 (권한이 없으면 null) */
+    @SuppressLint("MissingPermission")
+    private fun lastKnownLocationText(): String? = runCatching {
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            return@runCatching null
+        }
+        val manager = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+        val location = listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER)
+            .mapNotNull { provider -> runCatching { manager.getLastKnownLocation(provider) }.getOrNull() }
+            .maxByOrNull { it.time }
+            ?: return@runCatching null
+        val lat = String.format(Locale.US, "%.5f", location.latitude)
+        val lng = String.format(Locale.US, "%.5f", location.longitude)
+        "위도 $lat, 경도 $lng · 지도 https://maps.google.com/?q=$lat,$lng"
+    }.getOrNull()
 
     // ===================================================== v0.8.0 위젯·측면 버튼 안내
 
@@ -2262,6 +2426,7 @@ class MainActivity : ComponentActivity() {
         refreshSavedData()
         ui.ocrConfirm = null
         ui.page = "health"
+        ui.pageTab = "meds"
         val first = chosen.first()
         speakOnly(
             "${chosen.size}건의 약을 등록했어요. ${first.name}은 하루 ${first.dailyDoses}번, " +
@@ -2395,7 +2560,10 @@ class MainActivity : ComponentActivity() {
 
     fun openPage(page: String, label: String) {
         stage = Stage.IDLE
-        showPage(page)
+        // 가족 공금은 v0.8.1 부터 "가족·생활" 대분류 안의 소분류로 들어갑니다.
+        val target = if (page == "fund") "family" else page
+        showPage(target)
+        if (page == "fund") ui.pageTab = "fund"
         when (page) {
             "navigation" -> {
                 stage = Stage.DESTINATION
@@ -2424,6 +2592,7 @@ class MainActivity : ComponentActivity() {
                 speakOnly("복지 혜택 화면을 열었습니다. $welfareText")
             }
             "emergency" -> speakOnly("긴급 도움 화면을 열었습니다. 119 버튼이나 보호자 전화 버튼을 눌러 주세요.")
+            "family" -> speakOnly("가족 화면을 열었습니다. 가족 단톡방과 가족 공금을 탭으로 골라 보세요.")
             "signup" -> speakOnly("회원가입 화면을 열었습니다. 이름, 생년월일, 연락처, 아이디, 비밀번호를 넣어 주세요.")
             "login" -> speakOnly("로그인 화면을 열었습니다. 아이디와 비밀번호를 넣어 주세요.")
             "profile" -> {
@@ -2607,6 +2776,7 @@ class MainActivity : ComponentActivity() {
                 ui.guardianPhone = AccountInput.phoneDigits(updated.guardianPhone)
                 ui.profileEditFromSignup = false
                 ui.page = "profile"
+                ui.pageTab = "me"
                 ui.notice = "회원정보를 저장했습니다."
                 val detailText = buildString {
                     if (updated.bloodType.isNotBlank()) append("혈액형 ${updated.bloodType}, ")
@@ -3171,7 +3341,10 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onRemoveRecent = activity::removeRecentPlace,
                     onPlaceInputChange = activity::updatePlaceInput,
                     onAddFavoriteFromInput = activity::addFavoriteFromInput,
-                    onTaxi = { activity.openTaxiDialog(null) },
+                    onTaxi = { activity.openTaxiDialog(ui.destination.takeIf { it.isNotBlank() }) },
+                    onRequestTaxiFromFamily = { activity.requestTaxiFromFamily() },
+                    tab = ui.pageTab,
+                    onTab = activity::selectTab,
                     onBack = activity::goHome
                 )
                 "schedule" -> ScheduleScreen(
@@ -3184,10 +3357,17 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onAddPet = activity::openPetForm,
                     onDeletePet = activity::deletePetAppointment,
                     onPetRoute = activity::routeToPetClinic,
+                    tab = ui.pageTab,
+                    onTab = activity::selectTab,
                     onBack = activity::goHome
                 )
-                "fund" -> FundScreen(
+                "fund", "family" -> FamilyScreen(
                     ui = ui,
+                    tab = if (ui.page == "fund") "fund" else ui.pageTab,
+                    onTab = activity::selectTab,
+                    onOpenChat = activity::openFamilyChat,
+                    onSendNews = activity::sendFamilyNews,
+                    onOpenChatSettings = activity::openFamilyChatSettings,
                     onAddEntry = activity::openFundForm,
                     onDeleteEntry = activity::deleteFundEntry,
                     onAnnounce = activity::announce,
@@ -3208,6 +3388,11 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onPrescriptionCamera = activity::startPrescriptionCamera,
                     onPrescriptionGallery = activity::startPrescriptionGallery,
                     onOcrReading = { ui.ocrReading },
+                    statusOf = activity::benefitStatusOf,
+                    onRequestFamily = activity::requestFamilyNotification,
+                    onToggleExpanded = activity::toggleExpandedReminder,
+                    tab = ui.pageTab,
+                    onTab = activity::selectTab,
                     onBack = activity::goHome
                 )
                 "benefits" -> BenefitsScreen(
@@ -3217,6 +3402,9 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onToggleStatus = activity::toggleBenefitStatus,
                     onRequestFamily = activity::requestFamilyNotification,
                     onOpenHeader = { activity.announce("자녀 연락처는 회원가입 화면에서도 등록할 수 있습니다.") },
+                    onToggleExpanded = activity::toggleExpandedReminder,
+                    tab = ui.pageTab,
+                    onTab = activity::selectTab,
                     onBack = activity::goHome
                 )
                 "emergency" -> EmergencyScreen(
@@ -3256,6 +3444,10 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     onOpenLogin = activity::openLogin,
                     onLogout = activity::logout,
                     onOpenWidgetGuide = activity::openWidgetGuide,
+                    onWakeToggle = activity::toggleWake,
+                    onChangeMapApp = activity::openMapAppPicker,
+                    tab = ui.pageTab,
+                    onTab = activity::selectTab,
                     onBack = activity::goHome
                 )
                 "profile_edit" -> ProfileEditScreen(
@@ -3282,22 +3474,15 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                 else -> HomeScreen(
                     ui = ui,
                     onVoiceStart = { activity.startVoiceSession() },
-                    onWakeToggle = activity::toggleWake,
                     onFeature = { key -> activity.openPage(key, key) },
-                    onHospitalRoute = { activity.showRoute(ui.favoriteHospital ?: "병원", TravelMode.TRANSIT) },
-                    onSignup = activity::openSignup,
+                    onOpenCheckup = {
+                        activity.openPage("health", "건강관리")
+                        activity.selectTab("checkup")
+                    },
+                    onDial = activity::dial,
+                    onAnnounce = activity::announce,
                     onLogin = activity::openLogin,
-                    onProfile = activity::openProfile,
-                    onProfileEdit = { activity.openProfileEdit() },
-                    onLogout = activity::logout,
-                    onFamilyLinkToggle = activity::toggleFamilyVitalsLink,
-                    onChangeMapApp = activity::openMapAppPicker,
-                    onTaxi = { activity.openTaxiDialog(null) },
-                    onFamilyChat = activity::openFamilyChat,
-                    onWidgetGuide = activity::openWidgetGuide,
-                    onPrescriptionCamera = activity::startPrescriptionCamera,
-                    onPrescriptionGallery = activity::startPrescriptionGallery,
-                    onOcrReading = { ui.ocrReading }
+                    onSignup = activity::openSignup
                 )
             }
 
@@ -3428,6 +3613,7 @@ fun GilannaeApp(ui: GilannaeUiState, activity: MainActivity) {
                     installedApps = ui.taxiApps,
                     onLaunchApp = activity::launchTaxiApp,
                     onCall = activity::callTaxi,
+                    onRequestFamily = { activity.requestTaxiFromFamily() },
                     onDismiss = { ui.taxiDialogOpen = false }
                 )
             }
@@ -3477,6 +3663,9 @@ private fun MapAppPickerDialog(
 private fun ScreenColumn(
     title: String,
     onBack: () -> Unit,
+    tabs: List<MainActivity.PageTab> = emptyList(),
+    selectedTab: String = "",
+    onSelectTab: (String) -> Unit = {},
     content: @Composable ColumnScope.() -> Unit
 ) {
     Column(
@@ -3491,9 +3680,49 @@ private fun ScreenColumn(
             Text("처음으로", fontSize = 16.sp)
         }
         Text(title, fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Ink)
+        if (tabs.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            CategoryTabs(tabs = tabs, selected = selectedTab, onSelect = onSelectTab)
+        }
         Spacer(Modifier.height(14.dp))
         content()
         Spacer(Modifier.height(28.dp))
+    }
+}
+
+/** 대분류 화면 안의 소분류 탭 — 어르신이 누르기 쉽게 큰 버튼으로 보여 줍니다. */
+@Composable
+private fun CategoryTabs(
+    tabs: List<MainActivity.PageTab>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        tabs.forEach { tab ->
+            val active = tab.key == selected
+            if (active) {
+                Button(
+                    onClick = { onSelect(tab.key) },
+                    modifier = Modifier.height(50.dp),
+                    shape = RoundedCornerShape(25.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp)
+                ) {
+                    Text(tab.label, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { onSelect(tab.key) },
+                    modifier = Modifier.height(50.dp),
+                    shape = RoundedCornerShape(25.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp)
+                ) {
+                    Text(tab.label, fontSize = 16.sp, color = Ink)
+                }
+            }
+        }
     }
 }
 
@@ -3501,462 +3730,140 @@ private fun ScreenColumn(
 private fun HomeScreen(
     ui: GilannaeUiState,
     onVoiceStart: () -> Unit,
-    onWakeToggle: (Boolean) -> Unit,
     onFeature: (String) -> Unit,
-    onHospitalRoute: () -> Unit,
-    onSignup: () -> Unit,
+    onOpenCheckup: () -> Unit,
+    onDial: (String) -> Unit,
+    onAnnounce: (String) -> Unit,
     onLogin: () -> Unit,
-    onProfile: () -> Unit,
-    onProfileEdit: () -> Unit,
-    onLogout: () -> Unit,
-    onFamilyLinkToggle: (Boolean) -> Unit,
-    onChangeMapApp: () -> Unit,
-    onTaxi: () -> Unit,
-    onFamilyChat: () -> Unit,
-    onWidgetGuide: () -> Unit,
-    onPrescriptionCamera: () -> Unit,
-    onPrescriptionGallery: () -> Unit,
-    onOcrReading: () -> Boolean
+    onSignup: () -> Unit
 ) {
+    var reminderOpen by remember { mutableStateOf(false) }
     Column(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 18.dp),
+            .padding(horizontal = 18.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("길안내", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Green)
-        Spacer(Modifier.height(14.dp))
+        Text("길안내", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = Green)
+        Spacer(Modifier.height(8.dp))
 
-        // 로그인한 사용자에게는 이름으로, 로그인 전에는 가입 안내로 인사합니다.
         val profile = ui.userProfile
         Text(
             if (profile != null) "${profile.name}님, 안녕하세요" else "안녕하세요!",
-            fontSize = 28.sp,
+            fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
             color = Ink
         )
         Text(
             if (profile != null) "만 ${profile.age()}세 · ${profile.role}" else "무엇을 도와드릴까요?",
-            fontSize = 20.sp,
-            color = Ink
+            fontSize = 15.sp,
+            color = Color.DarkGray
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
-        // ------------------------------------------- 건강 지원 알림 배너 (v0.7.4)
-        if (ui.homeReminders.isNotEmpty()) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onFeature("benefits") },
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = AlertBg)
-            ) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text(
-                        "오늘 챙기실 건강 지원이 있어요",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Red
-                    )
-                    ui.homeReminders.take(5).forEach { reminder ->
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            reminder.title,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Ink
-                        )
-                        if (reminder.detail.isNotBlank()) {
-                            Text(reminder.detail, fontSize = 14.sp, color = Color.DarkGray)
-                        }
-                    }
-                    if (ui.homeReminders.size > 5) {
-                        Text("외 ${ui.homeReminders.size - 5}건 더 있어요", fontSize = 14.sp, color = Color.DarkGray)
-                    }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "눌러서 혜택 확인 · 받으셨으면 완료 체크",
-                        fontSize = 14.sp,
-                        color = Green
-                    )
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-        }
-
-        // 내 정보 · 로그인 · 회원가입
-        if (profile == null) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = onLogin, modifier = Modifier.weight(1f).height(52.dp)) {
-                    Text("로그인", fontSize = 18.sp)
-                }
-                OutlinedButton(onClick = onSignup, modifier = Modifier.weight(1f).height(52.dp)) {
-                    Text("회원가입", fontSize = 18.sp)
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                if (ui.hasAccount) "가입한 아이디로 로그인해 주세요" else "회원가입하면 생년월일로 만 나이 혜택을 골라 드려요",
-                fontSize = 14.sp,
-                color = Color.Gray
-            )
-            Spacer(Modifier.height(10.dp))
-        } else {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedButton(onClick = onProfile, modifier = Modifier.weight(1f).height(50.dp)) {
-                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("내 정보", fontSize = 17.sp)
-                }
-                OutlinedButton(onClick = onLogout, modifier = Modifier.weight(1f).height(50.dp)) {
-                    Text("로그아웃", fontSize = 17.sp)
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "${profile.birthSummary()} 기준으로 혜택을 골라 드려요",
-                fontSize = 14.sp,
-                color = Color.Gray
-            )
-            Spacer(Modifier.height(10.dp))
-        }
-
-        // 상세정보를 아직 넣지 않았으면 입력으로 이어 줍니다. (v0.7.2)
-        if (profile != null && !profile.hasDetails) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Pale)
-            ) {
-                Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("내 상세정보 입력하기", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Green)
-                    Text(
-                        "혈액형·질환·먹고 있는 약·주소를 넣으면 약 드실 시간을 챙겨 드려요",
-                        fontSize = 14.sp,
-                        color = Ink
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Button(onClick = onProfileEdit, modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                        Text("내 상세정보(혈액형·질환·복용약·주소) 입력하기", fontSize = 16.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        // 선호 지도 앱 (한눈에 보고 바꿀 수 있는 작은 버튼)
-        OutlinedButton(
-            onClick = onChangeMapApp,
-            shape = RoundedCornerShape(20.dp),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp)
-        ) {
-            Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(
-                "지도 앱: ${ui.preferredMapApp?.label ?: "아직 고르지 않았어요"}",
-                fontSize = 15.sp
-            )
-        }
-        Spacer(Modifier.height(14.dp))
-
-        // 약이 곧 떨어질 때 큰 글씨 알림
-        if (ui.reminders.isNotEmpty()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = AlertBg)
-            ) {
-                Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                    Text("약이 곧 떨어져요", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Red)
-                    Spacer(Modifier.height(6.dp))
-                    ui.reminders.forEach { med ->
-                        Text(
-                            "${med.name} · ${med.daysLeftText()}",
-                            fontSize = 19.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Ink
-                        )
-                        Text(
-                            "${spokenDate(med.prescribedDate)} 처방 · ${med.daysSupply}일치",
-                            fontSize = 15.sp,
-                            color = Color.DarkGray
-                        )
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    Text("병원에 들러 처방받으세요.", fontSize = 17.sp, color = Ink)
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = {
-                            if (ui.favoriteHospital != null) onHospitalRoute() else onFeature("health")
-                        },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
-                    ) {
-                        Text(if (ui.favoriteHospital != null) "병원 가는 길 보기" else "복용약 확인하기", fontSize = 17.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        // 혈압·맥박 이상 수치 경고
-        val latestVital = ui.vitals.firstOrNull()
-        if (latestVital != null && latestVital.isAbnormal) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = AlertBg)
-            ) {
-                Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                    Text("혈압·맥박이 평소와 달라요", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Red)
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "${latestVital.device} 측정 · ${latestVital.timeLabel}",
-                        fontSize = 16.sp,
-                        color = Color.DarkGray
-                    )
-                    Text(
-                        latestVital.summaryText(),
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Ink
-                    )
-                    Text(
-                        VitalRules.abnormalReason(
-                            latestVital.systolic,
-                            latestVital.diastolic,
-                            latestVital.pulse
-                        ),
-                        fontSize = 16.sp,
-                        color = Red
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (ui.familyVitalsLinked) "가족에게도 알림을 보냈어요." else "가족 알림이 꺼져 있어요. 건강관리에서 켜 주세요.",
-                        fontSize = 15.sp,
-                        color = Ink
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = { onFeature("health") },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
-                    ) {
-                        Text("건강관리 열기", fontSize = 17.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
+        // ------------------------------------------------ 1단: 초대형 음성 버튼
         Card(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(22.dp),
+            shape = RoundedCornerShape(24.dp),
             colors = CardDefaults.cardColors(containerColor = Pale)
         ) {
             Column(
                 Modifier.fillMaxWidth().padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Icon(Icons.Default.Mic, contentDescription = null, tint = Green, modifier = Modifier.size(46.dp))
-                Spacer(Modifier.height(6.dp))
+                Icon(Icons.Default.Mic, contentDescription = null, tint = Green, modifier = Modifier.size(44.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
                     when {
                         ui.listening -> "듣고 있어요..."
                         ui.speaking -> "안내 중이에요..."
-                        else -> "음성으로 말하기"
+                        else -> "어디 가시나요?"
                     },
-                    fontSize = 22.sp,
+                    fontSize = 21.sp,
                     fontWeight = FontWeight.Bold,
                     color = if (ui.listening) Green else Ink
                 )
-                Text("\"부천역까지 도보로 안내해줘\"", fontSize = 15.sp, color = Color.DarkGray)
+                Text("눌러서 말씀하세요", fontSize = 15.sp, color = Color.DarkGray)
                 Spacer(Modifier.height(12.dp))
                 Button(
                     onClick = onVoiceStart,
-                    modifier = Modifier.fillMaxWidth().height(58.dp),
-                    shape = RoundedCornerShape(14.dp)
+                    modifier = Modifier.fillMaxWidth().height(76.dp),
+                    shape = RoundedCornerShape(18.dp)
                 ) {
-                    Icon(Icons.Default.RecordVoiceOver, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("음성으로 말하기", fontSize = 20.sp)
+                    Icon(Icons.Default.RecordVoiceOver, contentDescription = null, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.width(10.dp))
+                    Text("🎤 말로 시키기", fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 }
                 if (ui.lastHeard.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
-                    Text("들은 말: ${ui.lastHeard}", fontSize = 15.sp, color = Green)
+                    Text("들은 말: ${ui.lastHeard}", fontSize = 14.sp, color = Green)
                 }
                 if (ui.notice.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
-                    Text(ui.notice, fontSize = 14.sp, color = Color.Gray)
+                    Text(ui.notice, fontSize = 13.sp, color = Color.Gray)
+                }
+                if (profile == null) {
+                    Spacer(Modifier.height(12.dp))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = onLogin, modifier = Modifier.weight(1f).height(52.dp)) {
+                            Text("로그인", fontSize = 17.sp)
+                        }
+                        OutlinedButton(onClick = onSignup, modifier = Modifier.weight(1f).height(52.dp)) {
+                            Text("회원가입", fontSize = 17.sp)
+                        }
+                    }
                 }
             }
         }
         Spacer(Modifier.height(12.dp))
 
-        // ------------------------------------------- v0.8.0 한 번에 쓰는 기능
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("한 번에 쓰는 기능", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
-                Spacer(Modifier.height(8.dp))
-
-                Button(onClick = onTaxi, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                    Icon(Icons.Default.LocalTaxi, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("🚕 택시 부르기", fontSize = 18.sp)
-                }
-                Spacer(Modifier.height(8.dp))
-
-                OutlinedButton(onClick = onFamilyChat, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                    Icon(Icons.Default.Chat, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("💬 가족 단톡방 연결", fontSize = 18.sp)
-                }
-                Spacer(Modifier.height(10.dp))
-
-                Text("📷 처방전·약 봉투 사진 등록", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-                Text(
-                    "약 봉투를 찍으면 약 이름과 복용 방법을 찾아 알려 드려요. 사진은 기기 안에서만 읽어요.",
-                    fontSize = 13.sp,
-                    color = Color.Gray
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onPrescriptionCamera,
-                        enabled = !onOcrReading(),
-                        modifier = Modifier.weight(1f).height(54.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp)
-                    ) {
-                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("사진 찍기", fontSize = 16.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onPrescriptionGallery,
-                        enabled = !onOcrReading(),
-                        modifier = Modifier.weight(1f).height(54.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp)
-                    ) {
-                        Text("앨범에서 고르기", fontSize = 16.sp)
-                    }
-                }
-                if (onOcrReading()) {
-                    Spacer(Modifier.height(6.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = Green)
-                        Spacer(Modifier.width(8.dp))
-                        Text("사진에서 글자를 읽고 있어요…", fontSize = 14.sp, color = Green)
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-
-                OutlinedButton(onClick = onWidgetGuide, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                    Icon(Icons.Default.Widgets, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("📱 위젯 추가 & 측면 버튼 두 번 누르기 설정 안내", fontSize = 16.sp)
-                }
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-
-        // 상시 음성 호출 스위치
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
+        // ------------------------------------- 오늘 챙길 알림 (접힌 요약 → 눌러서 펼치기)
+        if (ui.homeReminders.isNotEmpty()) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { reminderOpen = !reminderOpen },
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = AlertBg)
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text("상시 음성 호출", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
-                    Text("\"길안내\"라고 부르면 앱이 열립니다", fontSize = 14.sp, color = Color.Gray)
-                }
-                Switch(checked = ui.wakeEnabled, onCheckedChange = onWakeToggle)
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-
-        // 워치·스마트링 최근 측정 + 가족 알림 스위치
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp)) {
-                val recent = ui.vitals.firstOrNull()
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text("가족에게 알림", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            if (recent == null) {
-                                "이상 수치가 생기면 가족에게 문자로 알립니다"
-                            } else {
-                                "${recent.device} ${recent.bloodPressureText()} · 맥박 ${recent.pulseText()} · " +
-                                    VitalRules.verdictText(recent.isAbnormal)
-                            },
-                            fontSize = 14.sp,
-                            color = if (recent != null && recent.isAbnormal) Red else Color.Gray
+                            "🔔 오늘 챙길 것 ${ui.homeReminders.size}건",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Red,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            if (reminderOpen) "접기 ▴" else "눌러서 자세히 보기 ▾",
+                            fontSize = 13.sp,
+                            color = Green
                         )
                     }
-                    Switch(checked = ui.familyVitalsLinked, onCheckedChange = onFamilyLinkToggle)
-                }
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-
-        // 미수령 혜택 알림
-        if (ui.notReceivedCount > 0) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFFFFF8E1))
-            ) {
-                Column(Modifier.fillMaxWidth().padding(18.dp)) {
                     Text(
-                        "받을 수 있는 혜택 ${ui.benefits.size}건 중 ${ui.notReceivedCount}건을 아직 받지 않았어요",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Ink
+                        ui.homeReminders.first().title,
+                        fontSize = 15.sp,
+                        color = Ink,
+                        maxLines = 1
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = { onFeature("benefits") },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
-                    ) {
-                        Icon(Icons.Default.VolunteerActivism, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text("혜택 확인하기", fontSize = 17.sp)
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        val features = listOf(
-            Triple("길찾기", Icons.Default.Map, "navigation"),
-            Triple("일정·병원", Icons.Default.CalendarMonth, "schedule"),
-            Triple("가족 공금", Icons.Default.AccountBalanceWallet, "fund"),
-            Triple("건강관리", Icons.Default.Favorite, "health"),
-            Triple("복지 혜택", Icons.Default.VolunteerActivism, "benefits"),
-            Triple("긴급 도움", Icons.Default.Call, "emergency")
-        )
-        features.chunked(2).forEach { rowItems ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                rowItems.forEach { (label, icon, key) ->
-                    OutlinedButton(
-                        onClick = { onFeature(key) },
-                        modifier = Modifier.weight(1f).height(82.dp),
-                        shape = RoundedCornerShape(16.dp)
-                    ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(icon, contentDescription = null, modifier = Modifier.size(25.dp))
-                            Spacer(Modifier.height(4.dp))
-                            Text(label, fontSize = 17.sp)
+                    if (reminderOpen) {
+                        Spacer(Modifier.height(6.dp))
+                        ui.homeReminders.take(5).forEach { reminder ->
+                            Text("· ${reminder.title}", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            if (reminder.detail.isNotBlank()) {
+                                Text("   ${reminder.detail}", fontSize = 13.sp, color = Color.DarkGray)
+                            }
+                        }
+                        if (ui.homeReminders.size > 5) {
+                            Text("외 ${ui.homeReminders.size - 5}건 더 있어요", fontSize = 13.sp, color = Color.DarkGray)
+                        }
+                        TextButton(
+                            onClick = onOpenCheckup,
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
+                        ) {
+                            Text("검진·예방접종에서 자세히 보기 →", fontSize = 14.sp, color = Green)
                         }
                     }
                 }
@@ -3964,25 +3871,103 @@ private fun HomeScreen(
             Spacer(Modifier.height(10.dp))
         }
 
-        Spacer(Modifier.height(6.dp))
-        if (profile == null) {
-            OutlinedButton(onClick = onSignup, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                Text("회원가입하고 시작하기", fontSize = 19.sp)
+        // ------------------------------------------- 2단: 대분류 6개 (2열 큰 타일)
+        val tiles = listOf(
+            HomeTile("🗺️", "이동·길안내", "길찾기 · 택시", "navigation"),
+            HomeTile("💊", "건강관리", "복용약 · 검진", "health"),
+            HomeTile("📅", "일정관리", "내 일정 · 반려동물", "schedule"),
+            HomeTile("🎁", "나라 혜택", "받을 수 있는 혜택", "benefits"),
+            HomeTile("👨‍👩‍👧", "가족·생활", "단톡방 · 공금", "family"),
+            HomeTile("👤", "내 정보·설정", "회원정보 · 위젯", "profile")
+        )
+        tiles.chunked(2).forEach { rowItems ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                rowItems.forEach { tile ->
+                    Card(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(104.dp)
+                            .clickable { onFeature(tile.page) },
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        border = BorderStroke(1.dp, Pale)
+                    ) {
+                        Column(
+                            Modifier.fillMaxSize().padding(12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            Text(tile.emoji, fontSize = 30.sp)
+                            Spacer(Modifier.height(2.dp))
+                            Text(tile.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                            Text(tile.sub, fontSize = 12.sp, color = Color.Gray)
+                        }
+                    }
+                }
             }
-        } else {
-            Button(onClick = onProfile, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-                Text("내 정보 보기", fontSize = 18.sp)
+            Spacer(Modifier.height(10.dp))
+        }
+
+        // ------------------------------------------------ 3단: 긴급 연락 한 줄
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = AlertBg)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                Text("🚨 긴급 연락", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Red)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { onDial("112") },
+                        modifier = Modifier.weight(1f).height(60.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Red),
+                        contentPadding = PaddingValues(horizontal = 4.dp)
+                    ) {
+                        Text("112", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = { onDial("119") },
+                        modifier = Modifier.weight(1f).height(60.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = Red),
+                        contentPadding = PaddingValues(horizontal = 4.dp)
+                    ) {
+                        Text("119", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val phone = AccountInput.phoneDigits(ui.guardianPhone)
+                            if (phone.isNotBlank()) onDial(phone)
+                            else onAnnounce("등록된 가족 연락처가 없어요. 내 정보·설정에서 등록해 주세요.")
+                        },
+                        modifier = Modifier.weight(1f).height(60.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp)
+                    ) {
+                        Text("가족", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                TextButton(
+                    onClick = { onFeature("emergency") },
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                ) {
+                    Text("긴급할 때 이렇게 하세요 →", fontSize = 13.sp, color = Color.DarkGray)
+                }
             }
         }
-        Spacer(Modifier.height(10.dp))
-        Text(
-            if (profile != null) "${profile.birthSummary()} · ${profile.phone}"
-            else "로그인하면 생년월일로 나이에 맞는 혜택을 골라 드려요",
-            fontSize = 14.sp,
-            color = Color.Gray
-        )
+
     }
 }
+
+/** 홈 화면 대분류 타일 한 개 */
+private data class HomeTile(
+    val emoji: String,
+    val title: String,
+    val sub: String,
+    val page: String
+)
 
 @Composable
 private fun NavigationScreen(
@@ -3997,6 +3982,9 @@ private fun NavigationScreen(
     onPlaceInputChange: (String) -> Unit,
     onAddFavoriteFromInput: () -> Unit,
     onTaxi: () -> Unit,
+    onRequestTaxiFromFamily: () -> Unit,
+    tab: String,
+    onTab: (String) -> Unit,
     onBack: () -> Unit
 ) {
     var destinationInput by remember { mutableStateOf("") }
@@ -4004,7 +3992,67 @@ private fun NavigationScreen(
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = LocalFocusManager.current
 
-    ScreenColumn(title = "길찾기", onBack = onBack) {
+    ScreenColumn(
+        title = "이동·길안내",
+        onBack = onBack,
+        tabs = listOf(MainActivity.PageTab("route", "길찾기"), MainActivity.PageTab("taxi", "택시 부르기")),
+        selectedTab = tab,
+        onSelectTab = onTab
+    ) {
+        if (tab == "taxi") {
+            // ------------------------------------------------ 택시 부르기 (v0.8.1)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    Text("🚕 택시 부르기", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(
+                        "카카오 T·우버가 깔려 있으면 바로 열고, 없으면 콜택시 전화로 연결해 드려요.",
+                        fontSize = 14.sp,
+                        color = Color.DarkGray
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onTaxi, modifier = Modifier.fillMaxWidth().height(60.dp)) {
+                        Icon(Icons.Default.LocalTaxi, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("택시 앱 열기 · 콜택시 전화", fontSize = 18.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                    Text("혼자 부르기 어려우시면", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Green)
+                    Text(
+                        "가족에게 \"대신 택시를 불러 달라\"고 문자나 카톡을 바로 보낼 수 있어요.",
+                        fontSize = 14.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = onRequestTaxiFromFamily,
+                        modifier = Modifier.fillMaxWidth().height(60.dp)
+                    ) {
+                        Icon(Icons.Default.Person, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("👨‍👩‍👧 가족에게 택시 불러달라고 하기", fontSize = 16.sp)
+                    }
+                    Text(
+                        "문자 앱이 열리면 보내기만 누르시면 됩니다. 위치를 알려 주면 함께 적어 드려요.",
+                        fontSize = 13.sp,
+                        color = Color.Gray
+                    )
+                }
+            }
+            return@ScreenColumn
+        }
+
         // ---------------------------------------- 목적지 직접 입력 (v0.7.4)
         OutlinedTextField(
             value = destinationInput,
@@ -4167,12 +4215,6 @@ private fun NavigationScreen(
             Spacer(Modifier.height(6.dp))
         }
 
-        Spacer(Modifier.height(10.dp))
-        Button(onClick = onTaxi, modifier = Modifier.fillMaxWidth().height(58.dp)) {
-            Icon(Icons.Default.LocalTaxi, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("🚕 택시 부르기", fontSize = 18.sp)
-        }
     }
 }
 
@@ -4642,9 +4684,27 @@ private fun ScheduleScreen(
     onAddPet: () -> Unit,
     onDeletePet: (String) -> Unit,
     onPetRoute: (PetVetAppointment) -> Unit,
+    tab: String,
+    onTab: (String) -> Unit,
     onBack: () -> Unit
 ) {
-    ScreenColumn(title = "일정·병원", onBack = onBack) {
+    ScreenColumn(
+        title = "일정관리",
+        onBack = onBack,
+        tabs = listOf(MainActivity.PageTab("mine", "내 일정"), MainActivity.PageTab("pet", "반려동물 병원")),
+        selectedTab = tab,
+        onSelectTab = onTab
+    ) {
+        if (tab == "pet") {
+            PetScheduleSection(
+                ui = ui,
+                onAddPet = onAddPet,
+                onDeletePet = onDeletePet,
+                onPetRoute = onPetRoute
+            )
+            return@ScreenColumn
+        }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -4668,7 +4728,6 @@ private fun ScheduleScreen(
         }
         Spacer(Modifier.height(16.dp))
 
-        // ------------------------------------------------ 사용자가 넣은 일정 (v0.8.0)
         Text("📅 다가오는 일정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
         Text("직접 넣고 지울 수 있어요", fontSize = 13.sp, color = Color.Gray)
         Spacer(Modifier.height(6.dp))
@@ -4701,149 +4760,246 @@ private fun ScheduleScreen(
             Spacer(Modifier.width(6.dp))
             Text("일정 추가하기", fontSize = 17.sp)
         }
+        Spacer(Modifier.height(8.dp))
+        TextButton(
+            onClick = { onAnnounce("반려동물 병원 일정은 위의 '반려동물 병원' 탭에서 볼 수 있어요.") },
+            contentPadding = PaddingValues(horizontal = 0.dp)
+        ) {
+            Text("🐾 반려동물 병원 일정도 함께 챙겨 드려요 →", fontSize = 13.sp, color = Color.Gray)
+        }
+    }
+}
 
-        Spacer(Modifier.height(20.dp))
-
-        // ------------------------------------------------ 반려동물 병원 일정 (v0.8.0)
-        Text("🐾 반려동물 병원 일정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Text("아이 이름·동물병원·진료 날짜를 넣어 두면 잊지 않게 볼 수 있어요", fontSize = 13.sp, color = Color.Gray)
-        Spacer(Modifier.height(6.dp))
-        if (ui.petAppointments.isEmpty()) {
-            Text("아직 넣은 반려동물 일정이 없어요.", fontSize = 16.sp, color = Color.Gray)
-        } else {
-            ui.petAppointments.forEach { appointment ->
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = Pale)
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Pets, contentDescription = null, tint = Green, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                "${appointment.petName} · ${appointment.clinicName}",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Ink,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(appointment.dDayText(), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Green)
+/** 일정관리 → 반려동물 병원 소분류 */
+@Composable
+private fun PetScheduleSection(
+    ui: GilannaeUiState,
+    onAddPet: () -> Unit,
+    onDeletePet: (String) -> Unit,
+    onPetRoute: (PetVetAppointment) -> Unit
+) {
+    Text("🐾 반려동물 병원 일정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Text("아이 이름·동물병원·진료 날짜를 넣어 두면 잊지 않게 볼 수 있어요", fontSize = 13.sp, color = Color.Gray)
+    Spacer(Modifier.height(6.dp))
+    if (ui.petAppointments.isEmpty()) {
+        Text("아직 넣은 반려동물 일정이 없어요.", fontSize = 16.sp, color = Color.Gray)
+    } else {
+        ui.petAppointments.forEach { appointment ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Pets, contentDescription = null, tint = Green, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "${appointment.petName} · ${appointment.clinicName}",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Ink,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(appointment.dDayText(), fontSize = 14.sp, fontWeight = FontWeight.Bold, color = Green)
+                    }
+                    Text(appointment.whenText(), fontSize = 15.sp, color = Green)
+                    if (appointment.memo.isNotBlank()) {
+                        Text(appointment.memo, fontSize = 14.sp, color = Color.DarkGray)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onPetRoute(appointment) },
+                            modifier = Modifier.weight(1f).height(50.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("동물병원 길안내", fontSize = 15.sp)
                         }
-                        Text(appointment.whenText(), fontSize = 15.sp, color = Green)
-                        if (appointment.memo.isNotBlank()) {
-                            Text(appointment.memo, fontSize = 14.sp, color = Color.DarkGray)
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Button(
-                                onClick = { onPetRoute(appointment) },
-                                modifier = Modifier.weight(1f).height(50.dp),
-                                contentPadding = PaddingValues(horizontal = 6.dp)
-                            ) {
-                                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("동물병원 길안내", fontSize = 15.sp)
-                            }
-                            OutlinedButton(
-                                onClick = { onDeletePet(appointment.id) },
-                                modifier = Modifier.height(50.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp)
-                            ) {
-                                Text("삭제", fontSize = 14.sp, color = Red)
-                            }
+                        OutlinedButton(
+                            onClick = { onDeletePet(appointment.id) },
+                            modifier = Modifier.height(50.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp)
+                        ) {
+                            Text("삭제", fontSize = 14.sp, color = Red)
                         }
                     }
                 }
             }
         }
-        Spacer(Modifier.height(4.dp))
-        Button(onClick = onAddPet, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-            Icon(Icons.Default.Pets, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("🐾 반려동물 병원 일정 추가", fontSize = 17.sp)
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "동물병원 길안내를 누르면 대중교통으로 가는 길을 바로 열어 드려요.",
-            fontSize = 13.sp,
-            color = Color.Gray
-        )
     }
+    Spacer(Modifier.height(4.dp))
+    Button(onClick = onAddPet, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+        Icon(Icons.Default.Pets, contentDescription = null)
+        Spacer(Modifier.width(8.dp))
+        Text("🐾 반려동물 병원 일정 추가", fontSize = 17.sp)
+    }
+    Spacer(Modifier.height(6.dp))
+    Text(
+        "동물병원 길안내를 누르면 대중교통으로 가는 길을 바로 열어 드려요.",
+        fontSize = 13.sp,
+        color = Color.Gray
+    )
 }
 
 @Composable
-private fun FundScreen(
+private fun FamilyScreen(
     ui: GilannaeUiState,
+    tab: String,
+    onTab: (String) -> Unit,
+    onOpenChat: () -> Unit,
+    onSendNews: () -> Unit,
+    onOpenChatSettings: () -> Unit,
     onAddEntry: () -> Unit,
     onDeleteEntry: (String) -> Unit,
     onAnnounce: (String) -> Unit,
     onBack: () -> Unit
 ) {
-    ScreenColumn(title = "가족 공금", onBack = onBack) {
+    ScreenColumn(
+        title = "가족·생활",
+        onBack = onBack,
+        tabs = listOf(MainActivity.PageTab("chat", "가족 단톡방"), MainActivity.PageTab("fund", "가족 공금")),
+        selectedTab = tab,
+        onSelectTab = onTab
+    ) {
+        if (tab == "fund") {
+            FundSection(
+                ui = ui,
+                onAddEntry = onAddEntry,
+                onDeleteEntry = onDeleteEntry,
+                onAnnounce = onAnnounce
+            )
+            return@ScreenColumn
+        }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = Pale)
         ) {
-            Column(Modifier.fillMaxWidth().padding(20.dp)) {
-                Text("가족 공금 잔액", fontSize = 17.sp, color = Ink)
-                Spacer(Modifier.height(4.dp))
-                Text("${wonText(ui.fundBalance)}원", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Green)
+            Column(Modifier.fillMaxWidth().padding(18.dp)) {
+                Text("💬 가족 단톡방", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Ink)
                 Text(
-                    if (ui.fundEntries.isEmpty()) "내역을 넣으면 잔액이 자동으로 계산돼요"
-                    else "넣은 돈과 쓴 돈을 더한 금액이에요",
+                    "누르면 카카오톡이 바로 열립니다. 가족방을 골라 들어가세요.",
                     fontSize = 14.sp,
+                    color = Color.DarkGray
+                )
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onOpenChat, modifier = Modifier.fillMaxWidth().height(62.dp)) {
+                    Icon(Icons.Default.Chat, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("💬 가족 카톡 열기", fontSize = 19.sp)
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = onSendNews, modifier = Modifier.fillMaxWidth().height(58.dp)) {
+                    Icon(Icons.Default.Chat, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("📣 카톡으로 오늘 소식 보내기", fontSize = 17.sp)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "복용약·혈압·미수령 혜택·다음 일정을 한 통에 담아 보냅니다.",
+                    fontSize = 13.sp,
                     color = Color.Gray
+                )
+                Spacer(Modifier.height(2.dp))
+                TextButton(onClick = onOpenChatSettings, contentPadding = PaddingValues(horizontal = 0.dp)) {
+                    Text("오픈채팅 링크 설정(선택)", fontSize = 14.sp, color = Color.Gray)
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("가족에게 알림", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    if (ui.familyVitalsLinked) "이상 수치가 생기면 가족에게 문자로 알려 드려요."
+                    else "가족 알림이 꺼져 있어요. 건강관리 → 혈압·맥박에서 켤 수 있어요.",
+                    fontSize = 14.sp,
+                    color = Ink
                 )
             }
         }
-        Spacer(Modifier.height(16.dp))
-        Text("최근 내역", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Spacer(Modifier.height(8.dp))
-        if (ui.fundEntries.isEmpty()) {
-            Text("아직 내역이 없어요. 아래 버튼으로 넣어 주세요.", fontSize = 15.sp, color = Color.Gray)
-        } else {
-            ui.fundEntries.forEach { entry ->
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White)
+    }
+}
+
+/** 가족·생활 → 가족 공금 소분류 */
+@Composable
+private fun FundSection(
+    ui: GilannaeUiState,
+    onAddEntry: () -> Unit,
+    onDeleteEntry: (String) -> Unit,
+    onAnnounce: (String) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = Pale)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(20.dp)) {
+            Text("가족 공금 잔액", fontSize = 17.sp, color = Ink)
+            Spacer(Modifier.height(4.dp))
+            Text("${wonText(ui.fundBalance)}원", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Green)
+            Text(
+                if (ui.fundEntries.isEmpty()) "내역을 넣으면 잔액이 자동으로 계산돼요"
+                else "넣은 돈과 쓴 돈을 더한 금액이에요",
+                fontSize = 14.sp,
+                color = Color.Gray
+            )
+        }
+    }
+    Spacer(Modifier.height(16.dp))
+    Text("최근 내역", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Spacer(Modifier.height(8.dp))
+    if (ui.fundEntries.isEmpty()) {
+        Text("아직 내역이 없어요. 아래 버튼으로 넣어 주세요.", fontSize = 15.sp, color = Color.Gray)
+    } else {
+        ui.fundEntries.forEach { entry ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(entry.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-                            Text(entry.dateText(), fontSize = 14.sp, color = Color.DarkGray)
-                        }
-                        Text(
-                            entry.amountText(),
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (entry.amount >= 0) Green else Red
-                        )
-                        TextButton(onClick = { onDeleteEntry(entry.id) }) {
-                            Text("삭제", fontSize = 13.sp, color = Color.Gray)
-                        }
+                    Column(Modifier.weight(1f)) {
+                        Text(entry.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text(entry.dateText(), fontSize = 14.sp, color = Color.DarkGray)
+                    }
+                    Text(
+                        entry.amountText(),
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (entry.amount >= 0) Green else Red
+                    )
+                    TextButton(onClick = { onDeleteEntry(entry.id) }) {
+                        Text("삭제", fontSize = 13.sp, color = Color.Gray)
                     }
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Button(onClick = onAddEntry, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-            Icon(Icons.Default.Add, contentDescription = null)
-            Spacer(Modifier.width(8.dp))
-            Text("공금 내역 추가하기", fontSize = 17.sp)
-        }
-        Spacer(Modifier.height(8.dp))
-        OutlinedButton(
-            onClick = { onAnnounce("자녀에게 공금을 요청하는 기능은 다음 단계에서 연결됩니다.") },
-            modifier = Modifier.fillMaxWidth().height(56.dp)
-        ) {
-            Text("자녀에게 요청하기", fontSize = 17.sp)
-        }
+    }
+    Spacer(Modifier.height(8.dp))
+    Button(onClick = onAddEntry, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+        Icon(Icons.Default.Add, contentDescription = null)
+        Spacer(Modifier.width(8.dp))
+        Text("공금 내역 추가하기", fontSize = 17.sp)
+    }
+    Spacer(Modifier.height(8.dp))
+    OutlinedButton(
+        onClick = { onAnnounce("자녀에게 공금을 요청하는 기능은 다음 단계에서 연결됩니다.") },
+        modifier = Modifier.fillMaxWidth().height(56.dp)
+    ) {
+        Text("자녀에게 요청하기", fontSize = 17.sp)
     }
 }
 
@@ -4863,192 +5019,85 @@ private fun HealthScreen(
     onPrescriptionCamera: () -> Unit,
     onPrescriptionGallery: () -> Unit,
     onOcrReading: () -> Boolean,
+    statusOf: (String) -> BenefitStatus,
+    onRequestFamily: (WelfareBenefit) -> Unit,
+    onToggleExpanded: (String) -> Unit,
+    tab: String,
+    onTab: (String) -> Unit,
     onBack: () -> Unit
 ) {
-    var morning by remember { mutableStateOf(true) }
-    var lunch by remember { mutableStateOf(true) }
-    var evening by remember { mutableStateOf(false) }
-
     val latest = ui.vitals.firstOrNull()
     val watchVital = ui.vitals.firstOrNull { it.device == "워치" }
     val ringVital = ui.vitals.firstOrNull { it.device == "스마트링" }
 
-    ScreenColumn(title = "건강관리", onBack = onBack) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatCard(
-                Modifier.weight(1f),
-                "최근 혈압",
-                latest?.bloodPressureText() ?: "-",
-                Icons.Default.HealthAndSafety
-            )
-            StatCard(
-                Modifier.weight(1f),
-                "최근 맥박",
-                latest?.pulseText() ?: "-",
-                Icons.Default.Favorite
-            )
+    ScreenColumn(
+        title = "건강관리",
+        onBack = onBack,
+        tabs = listOf(
+            MainActivity.PageTab("meds", "복용약"),
+            MainActivity.PageTab("ocr", "처방전 사진"),
+            MainActivity.PageTab("vitals", "혈압·맥박"),
+            MainActivity.PageTab("checkup", "검진·예방접종")
+        ),
+        selectedTab = tab,
+        onSelectTab = onTab
+    ) {
+        when (tab) {
+            "ocr" -> {
+                PrescriptionPhotoSection(
+                    ui = ui,
+                    onPrescriptionCamera = onPrescriptionCamera,
+                    onPrescriptionGallery = onPrescriptionGallery,
+                    onOcrReading = onOcrReading
+                )
+                return@ScreenColumn
+            }
+            "vitals" -> {
+                VitalSection(
+                    ui = ui,
+                    latest = latest,
+                    watchVital = watchVital,
+                    ringVital = ringVital,
+                    onToggleFamilyLink = onToggleFamilyLink,
+                    onTestVital = onTestVital,
+                    onNotifyFamily = onNotifyFamily,
+                    onOpenGuardian = onOpenGuardian
+                )
+                return@ScreenColumn
+            }
+            "checkup" -> {
+                CheckupSection(
+                    ui = ui,
+                    statusOf = statusOf,
+                    onRequestFamily = onRequestFamily,
+                    onToggleExpanded = onToggleExpanded
+                )
+                return@ScreenColumn
+            }
         }
-        Spacer(Modifier.height(16.dp))
 
-        // ------------------------------------------------ 이상 수치 경고 카드
-        if (latest != null && latest.isAbnormal) {
+        // ------------------------------------------------ 복용약 소분류
+        if (ui.reminders.isNotEmpty()) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
                 colors = CardDefaults.cardColors(containerColor = AlertBg)
             ) {
                 Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                    Text("이상 수치가 감지됐어요", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Red)
+                    Text("약이 곧 떨어져요", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Red)
                     Spacer(Modifier.height(4.dp))
-                    Text(
-                        "${latest.device} · ${latest.timeLabel} · ${latest.summaryText()}",
-                        fontSize = 16.sp,
-                        color = Ink
-                    )
-                    Text(
-                        VitalRules.abnormalReason(latest.systolic, latest.diastolic, latest.pulse),
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Red
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        if (ui.familyVitalsLinked) {
-                            "가족에게 이상 수치 알림을 보냈어요. 필요하면 다시 보낼 수 있어요."
-                        } else {
-                            "가족 알림이 꺼져 있어 아무에게도 알리지 않았어요."
-                        },
-                        fontSize = 15.sp,
-                        color = Ink
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    Button(
-                        onClick = { onNotifyFamily(latest) },
-                        modifier = Modifier.fillMaxWidth().height(52.dp)
-                    ) {
-                        Text("가족에게 알리기", fontSize = 17.sp)
+                    ui.reminders.forEach { med ->
+                        Text("${med.name} · ${med.daysLeftText()}", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
                     }
+                    Text("병원에 들러 처방받으세요.", fontSize = 15.sp, color = Ink)
                 }
             }
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
         }
-
-        // ------------------------------------------- 워치·스마트링 최근 측정
-        Text("워치·스마트링 최근 측정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Spacer(Modifier.height(6.dp))
-        val deviceVitals = listOfNotNull(watchVital, ringVital)
-        if (deviceVitals.isEmpty()) {
-            Text("아직 측정 기록이 없어요.", fontSize = 16.sp, color = Color.Gray)
-        } else {
-            deviceVitals.forEach { record -> VitalCard(record) }
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "기준: 수축기 140 이상 또는 90 이하, 이완기 90 이상, 맥박 100 이상 또는 50 이하",
-            fontSize = 13.sp,
-            color = Color.Gray
-        )
-        Spacer(Modifier.height(16.dp))
-
-        // ------------------------------------------------------- 가족 연동
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = Pale)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("가족에게 알림", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-                        Text(
-                            if (ui.familyVitalsLinked) "이상 수치가 생기면 가족에게 문자로 알림" else "이상 수치가 생겨도 가족에게 알리지 않음",
-                            fontSize = 14.sp,
-                            color = Color.DarkGray
-                        )
-                    }
-                    Switch(checked = ui.familyVitalsLinked, onCheckedChange = onToggleFamilyLink)
-                }
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = onOpenGuardian,
-                    modifier = Modifier.fillMaxWidth().height(50.dp)
-                ) {
-                    Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("가족 연락처 등록 · 변경", fontSize = 16.sp)
-                }
-            }
-        }
-        Spacer(Modifier.height(16.dp))
-
-        // ------------------------------------------------------- 수치 테스트
-        Text("측정 수치 테스트", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            OutlinedButton(
-                onClick = { onTestVital(false) },
-                modifier = Modifier.weight(1f).height(54.dp)
-            ) {
-                Text("정상 수치", fontSize = 16.sp)
-            }
-            OutlinedButton(
-                onClick = { onTestVital(true) },
-                modifier = Modifier.weight(1f).height(54.dp)
-            ) {
-                Text("이상 수치", fontSize = 16.sp, color = Red)
-            }
-        }
-        Spacer(Modifier.height(16.dp))
 
         Text("복용 중인 약", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
-        Text(
-            "하루 몇 번, 무엇 때문에 먹는 약인지 큰 글씨로 보여 드려요",
-            fontSize = 13.sp,
-            color = Color.Gray
-        )
+        Text("하루 몇 번, 무엇 때문에 먹는 약인지 큰 글씨로 보여 드려요", fontSize = 13.sp, color = Color.Gray)
         Spacer(Modifier.height(6.dp))
-
-        // ---------------------------------------- v0.8.0 처방전·약 봉투 사진 등록
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Pale)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                Text("📷 처방전·약 봉투 사진 등록", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
-                Text(
-                    "사진을 찍으면 약 이름과 하루 몇 번·식전식후를 찾아 알려 드려요. 사진은 기기 안에서만 읽습니다.",
-                    fontSize = 13.sp,
-                    color = Ink
-                )
-                Spacer(Modifier.height(8.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = onPrescriptionCamera,
-                        enabled = !onOcrReading(),
-                        modifier = Modifier.weight(1f).height(52.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp)
-                    ) {
-                        Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("사진 찍기", fontSize = 16.sp)
-                    }
-                    OutlinedButton(
-                        onClick = onPrescriptionGallery,
-                        enabled = !onOcrReading(),
-                        modifier = Modifier.weight(1f).height(52.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp)
-                    ) {
-                        Text("앨범에서 고르기", fontSize = 16.sp)
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-
         if (ui.medications.isEmpty()) {
             Text("등록된 복용약이 없어요.", fontSize = 16.sp, color = Color.Gray)
         } else {
@@ -5071,9 +5120,19 @@ private fun HealthScreen(
         OutlinedButton(onClick = onAddMedication, modifier = Modifier.fillMaxWidth().height(54.dp)) {
             Text("직접 입력해서 등록", fontSize = 17.sp)
         }
+        Spacer(Modifier.height(8.dp))
+        TextButton(
+            onClick = { onAnnounce("처방전·약 봉투 사진으로 등록하려면 위의 '처방전 사진' 탭을 눌러 주세요.") },
+            contentPadding = PaddingValues(horizontal = 0.dp)
+        ) {
+            Text("📷 처방전 사진으로 한 번에 등록하기 →", fontSize = 13.sp, color = Color.Gray)
+        }
         Spacer(Modifier.height(16.dp))
 
         Text("오늘 약 복용", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        var morning by remember { mutableStateOf(true) }
+        var lunch by remember { mutableStateOf(true) }
+        var evening by remember { mutableStateOf(false) }
         listOf(
             Triple("아침", morning, { value: Boolean -> morning = value }),
             Triple("점심", lunch, { value: Boolean -> lunch = value }),
@@ -5093,6 +5152,286 @@ private fun HealthScreen(
             modifier = Modifier.fillMaxWidth().height(54.dp)
         ) {
             Text("건강기기 연결 안내", fontSize = 16.sp)
+        }
+    }
+}
+
+/** 건강관리 → 처방전 사진 소분류 */
+@Composable
+private fun PrescriptionPhotoSection(
+    ui: GilannaeUiState,
+    onPrescriptionCamera: () -> Unit,
+    onPrescriptionGallery: () -> Unit,
+    onOcrReading: () -> Boolean
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Pale)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Text("📷 처방전·약 봉투 사진 등록", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Green)
+            Text(
+                "사진을 찍으면 약 이름과 하루 몇 번·식전식후를 찾아 알려 드려요.",
+                fontSize = 14.sp,
+                color = Ink
+            )
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onPrescriptionCamera,
+                    enabled = !onOcrReading(),
+                    modifier = Modifier.weight(1f).height(60.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Icon(Icons.Default.PhotoCamera, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("사진 찍기", fontSize = 17.sp)
+                }
+                OutlinedButton(
+                    onClick = onPrescriptionGallery,
+                    enabled = !onOcrReading(),
+                    modifier = Modifier.weight(1f).height(60.dp),
+                    contentPadding = PaddingValues(horizontal = 6.dp)
+                ) {
+                    Text("앨범에서 고르기", fontSize = 16.sp)
+                }
+            }
+            if (onOcrReading()) {
+                Spacer(Modifier.height(8.dp))
+                Text("사진에서 약 이름을 읽고 있어요...", fontSize = 14.sp, color = Green)
+            }
+        }
+    }
+    Spacer(Modifier.height(14.dp))
+    Text("이렇게 쓰세요", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Text("1. 약 봉투나 처방전을 밝은 곳에 놓고 찍으세요.", fontSize = 15.sp, color = Ink)
+    Text("2. 읽어 준 약 이름과 복용 방법을 확인해 주세요.", fontSize = 15.sp, color = Ink)
+    Text("3. [선택한 약 모두 등록] 을 누르면 복용 알림까지 한 번에 맞춰 드려요.", fontSize = 15.sp, color = Ink)
+    Spacer(Modifier.height(10.dp))
+    Text(
+        "사진은 기기 안에서만 읽고 밖으로 보내지 않습니다.",
+        fontSize = 13.sp,
+        color = Color.Gray
+    )
+    Spacer(Modifier.height(12.dp))
+    Text(
+        "등록된 약 ${ui.medications.size}개 · 복용약 탭에서 확인할 수 있어요",
+        fontSize = 14.sp,
+        color = Color.Gray
+    )
+}
+
+/** 건강관리 → 혈압·맥박 소분류 */
+@Composable
+private fun VitalSection(
+    ui: GilannaeUiState,
+    latest: VitalRecord?,
+    watchVital: VitalRecord?,
+    ringVital: VitalRecord?,
+    onToggleFamilyLink: (Boolean) -> Unit,
+    onTestVital: (Boolean) -> Unit,
+    onNotifyFamily: (VitalRecord) -> Unit,
+    onOpenGuardian: () -> Unit
+) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StatCard(Modifier.weight(1f), "최근 혈압", latest?.bloodPressureText() ?: "-", Icons.Default.HealthAndSafety)
+        StatCard(Modifier.weight(1f), "최근 맥박", latest?.pulseText() ?: "-", Icons.Default.Favorite)
+    }
+    Spacer(Modifier.height(16.dp))
+
+    if (latest != null && latest.isAbnormal) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = AlertBg)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                Text("이상 수치가 감지됐어요", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Red)
+                Spacer(Modifier.height(4.dp))
+                Text("${latest.device} · ${latest.timeLabel} · ${latest.summaryText()}", fontSize = 16.sp, color = Ink)
+                Text(
+                    VitalRules.abnormalReason(latest.systolic, latest.diastolic, latest.pulse),
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Red
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (ui.familyVitalsLinked) "가족에게 이상 수치 알림을 보냈어요."
+                    else "가족 알림이 꺼져 있어 아무에게도 알리지 않았어요.",
+                    fontSize = 15.sp,
+                    color = Ink
+                )
+                Spacer(Modifier.height(10.dp))
+                Button(onClick = { onNotifyFamily(latest) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                    Text("가족에게 알리기", fontSize = 17.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+    }
+
+    Text("워치·스마트링 최근 측정", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Spacer(Modifier.height(6.dp))
+    val deviceVitals = listOfNotNull(watchVital, ringVital)
+    if (deviceVitals.isEmpty()) {
+        Text("아직 측정 기록이 없어요.", fontSize = 16.sp, color = Color.Gray)
+    } else {
+        deviceVitals.forEach { record -> VitalCard(record) }
+    }
+    Spacer(Modifier.height(6.dp))
+    Text(
+        "기준: 수축기 140 이상 또는 90 이하, 이완기 90 이상, 맥박 100 이상 또는 50 이하",
+        fontSize = 13.sp,
+        color = Color.Gray
+    )
+    Spacer(Modifier.height(16.dp))
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Pale)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("가족에게 알림", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text(
+                        if (ui.familyVitalsLinked) "이상 수치가 생기면 가족에게 문자로 알림"
+                        else "이상 수치가 생겨도 가족에게 알리지 않음",
+                        fontSize = 14.sp,
+                        color = Color.DarkGray
+                    )
+                }
+                Switch(checked = ui.familyVitalsLinked, onCheckedChange = onToggleFamilyLink)
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = onOpenGuardian, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("가족 연락처 등록 · 변경", fontSize = 16.sp)
+            }
+        }
+    }
+    Spacer(Modifier.height(16.dp))
+
+    Text("측정 수치 테스트", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Spacer(Modifier.height(6.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedButton(onClick = { onTestVital(false) }, modifier = Modifier.weight(1f).height(54.dp)) {
+            Text("정상 수치", fontSize = 16.sp)
+        }
+        OutlinedButton(onClick = { onTestVital(true) }, modifier = Modifier.weight(1f).height(54.dp)) {
+            Text("이상 수치", fontSize = 16.sp, color = Red)
+        }
+    }
+}
+
+/** 건강검진·예방접종으로 보여 줄 혜택인지 */
+private fun isCheckupLike(id: String): Boolean =
+    id.startsWith("national_checkup") || id.startsWith("dental_scaling") ||
+        id.startsWith("flu_vaccine") || id.startsWith("pneumococcus_vaccine") ||
+        id.startsWith("cancer_")
+
+/** 건강관리 → 검진·예방접종 소분류 (접힌 요약 → 눌러서 자세히) */
+@Composable
+private fun CheckupSection(
+    ui: GilannaeUiState,
+    statusOf: (String) -> BenefitStatus,
+    onRequestFamily: (WelfareBenefit) -> Unit,
+    onToggleExpanded: (String) -> Unit
+) {
+    val items = ui.benefits.filter { isCheckupLike(it.id) }
+    Text("🩺 국가건강검진 · 예방접종", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Text("카드를 누르면 대상·기간·신청 방법을 펼쳐 볼 수 있어요", fontSize = 13.sp, color = Color.Gray)
+    Spacer(Modifier.height(8.dp))
+
+    if (items.isEmpty()) {
+        Text("지금 나이에 해당하는 검진·예방접종이 없어요.", fontSize = 16.sp, color = Color.Gray)
+    }
+    items.forEach { benefit ->
+        CollapsibleAlertCard(
+            emoji = if (benefit.id.startsWith("national_checkup")) "🏥" else "💉",
+            title = benefit.remindTitle.ifBlank { benefit.title },
+            summary = benefit.remindDetail.ifBlank { benefit.summary },
+            expanded = ui.expandedReminders.contains(benefit.id),
+            onToggle = { onToggleExpanded(benefit.id) },
+            detail = {
+                InfoRow("지원 대상", "만 ${benefit.minAge}세 이상")
+                InfoRow("담당 기관", benefit.agency)
+                InfoRow("기간", if (benefit.id.startsWith("national_checkup")) "매년 12월 31일까지" else "연중 (기관 일정에 따라)")
+                Spacer(Modifier.height(4.dp))
+                Text("신청·이용 방법", fontSize = 14.sp, color = Color.Gray)
+                Text(benefit.howTo, fontSize = 15.sp, color = Ink)
+                if (statusOf(benefit.id) == BenefitStatus.NOT_RECEIVED) {
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = { onRequestFamily(benefit) },
+                        modifier = Modifier.fillMaxWidth().height(50.dp)
+                    ) {
+                        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("가족에게 대신 신청 알림 보내기", fontSize = 15.sp)
+                    }
+                }
+            }
+        )
+        Spacer(Modifier.height(8.dp))
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "혜택 내용은 정책에 따라 달라질 수 있어요. 신청 전에 주민센터나 복지로에서 확인해 주세요.",
+        fontSize = 12.sp,
+        color = Color.Gray
+    )
+}
+
+/** 알림 요약 카드 — 처음엔 제목·한 줄 요약만, 누르면 자세히 펼쳐집니다. */
+@Composable
+private fun CollapsibleAlertCard(
+    emoji: String,
+    title: String,
+    summary: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    detail: @Composable ColumnScope.() -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable { onToggle() },
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (expanded) Color(0xFFFFFBF2) else Color.White
+        )
+    ) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("$emoji ", fontSize = 20.sp)
+                Text(
+                    title,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Ink,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    if (expanded) "접기 ▴" else "눌러서 자세히 보기 ▾",
+                    fontSize = 13.sp,
+                    color = Green
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                summary,
+                fontSize = 15.sp,
+                color = Color.DarkGray,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (expanded) {
+                Spacer(Modifier.height(10.dp))
+                detail()
+            }
         }
     }
 }
@@ -5156,9 +5495,29 @@ private fun BenefitsScreen(
     onToggleStatus: (WelfareBenefit) -> Unit,
     onRequestFamily: (WelfareBenefit) -> Unit,
     onOpenHeader: () -> Unit,
+    onToggleExpanded: (String) -> Unit,
+    tab: String,
+    onTab: (String) -> Unit,
     onBack: () -> Unit
 ) {
-    ScreenColumn(title = "복지 혜택", onBack = onBack) {
+    ScreenColumn(
+        title = "나라 혜택",
+        onBack = onBack,
+        tabs = listOf(
+            MainActivity.PageTab("list", "받을 수 있는 혜택"),
+            MainActivity.PageTab("family", "가족에게 알림")
+        ),
+        selectedTab = tab,
+        onSelectTab = onTab
+    ) {
+        if (tab == "family") {
+            BenefitsFamilySection(
+                ui = ui,
+                onOpenHeader = onOpenHeader
+            )
+            return@ScreenColumn
+        }
+
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -5184,7 +5543,6 @@ private fun BenefitsScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 if (profile != null) {
-                    // 생년월일은 내 정보에서 등록한 값으로 계산합니다.
                     Text(
                         "${profile.name}님의 생년월일로 만 나이를 계산했어요. 바꾸려면 내 정보를 확인해 주세요.",
                         fontSize = 14.sp,
@@ -5214,41 +5572,59 @@ private fun BenefitsScreen(
             }
         }
         Spacer(Modifier.height(10.dp))
-
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Color.White)
-        ) {
-            Row(
-                Modifier.fillMaxWidth().clickable { onOpenHeader() }.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(Icons.Default.Person, contentDescription = null, tint = Green)
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        if (ui.guardianSaved) "자녀 ${ui.guardianName.ifBlank { "보호자" }} · ${AccountInput.formatPhone(ui.guardianPhone)}" else "자녀 연락처가 아직 없어요",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Ink
-                    )
-                    Text("회원가입 화면에서 등록할 수 있어요", fontSize = 13.sp, color = Color.Gray)
-                }
-            }
-        }
-        Spacer(Modifier.height(16.dp))
+        Text("카드를 누르면 대상·기간·신청 방법이 펼쳐집니다", fontSize = 13.sp, color = Color.Gray)
+        Spacer(Modifier.height(8.dp))
 
         ui.benefits.forEach { benefit ->
             val status = statusOf(benefit.id)
-            BenefitCard(
-                benefit = benefit,
-                status = status,
-                lastRequest = ui.familyRequests.firstOrNull { it.benefitId == benefit.id },
-                onToggleStatus = { onToggleStatus(benefit) },
-                onRequestFamily = { onRequestFamily(benefit) }
-            )
-            Spacer(Modifier.height(10.dp))
+            val expanded = ui.expandedReminders.contains(benefit.id)
+            val lastRequest = ui.familyRequests.firstOrNull { it.benefitId == benefit.id }
+            CollapsibleAlertCard(
+                emoji = benefitEmoji(benefit.id),
+                title = benefit.title,
+                summary = benefit.summary,
+                expanded = expanded,
+                onToggle = { onToggleExpanded(benefit.id) }
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        status.label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (status == BenefitStatus.RECEIVED) Green else Red
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text("${benefit.agency} · 만 ${benefit.minAge}세 이상", fontSize = 13.sp, color = Color.Gray)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text("신청·이용 방법", fontSize = 14.sp, color = Color.Gray)
+                Text(benefit.howTo, fontSize = 15.sp, color = Ink)
+                Text("정책 기준일 ${benefit.basisDate}", fontSize = 12.sp, color = Color.Gray)
+                Spacer(Modifier.height(10.dp))
+                if (status == BenefitStatus.NOT_RECEIVED) {
+                    Button(onClick = { onRequestFamily(benefit) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                        Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("자녀에게 대신 신청 알림 보내기", fontSize = 16.sp)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                }
+                OutlinedButton(onClick = { onToggleStatus(benefit) }, modifier = Modifier.fillMaxWidth().height(48.dp)) {
+                    Text(
+                        if (status == BenefitStatus.RECEIVED) "미수령으로 되돌리기" else "수령 완료로 표시",
+                        fontSize = 15.sp
+                    )
+                }
+                if (lastRequest != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "보호자에게 알림 보냄 · ${lastRequest.requestedAt} (${lastRequest.channel})",
+                        fontSize = 12.sp,
+                        color = Green
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
         }
 
         Spacer(Modifier.height(6.dp))
@@ -5257,6 +5633,74 @@ private fun BenefitsScreen(
             fontSize = 12.sp,
             color = Color.Gray
         )
+    }
+}
+
+/** 혜택 종류를 한눈에 알아보기 위한 표시 */
+private fun benefitEmoji(id: String): String = when {
+    id.startsWith("national_checkup") -> "🏥"
+    id.startsWith("dental") -> "🦷"
+    id.startsWith("flu_vaccine") || id.startsWith("pneumococcus") -> "💉"
+    id.startsWith("cancer") -> "🩺"
+    id.startsWith("basic_pension") -> "💰"
+    id.startsWith("senior_transit") -> "🚇"
+    id.startsWith("dental_implant") -> "🦷"
+    else -> "🎁"
+}
+
+/** 나라 혜택 → 가족에게 알림 소분류 */
+@Composable
+private fun BenefitsFamilySection(
+    ui: GilannaeUiState,
+    onOpenHeader: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().clickable { onOpenHeader() }.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.Person, contentDescription = null, tint = Green)
+            Spacer(Modifier.width(8.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (ui.guardianSaved) "자녀 ${ui.guardianName.ifBlank { "보호자" }} · ${AccountInput.formatPhone(ui.guardianPhone)}"
+                    else "자녀 연락처가 아직 없어요",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Ink
+                )
+                Text("회원가입 화면에서 등록할 수 있어요", fontSize = 13.sp, color = Color.Gray)
+            }
+        }
+    }
+    Spacer(Modifier.height(16.dp))
+
+    Text("가족에게 보낸 알림", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+    Spacer(Modifier.height(6.dp))
+    if (ui.familyRequests.isEmpty()) {
+        Text(
+            "아직 보낸 알림이 없어요. '받을 수 있는 혜택' 탭에서 카드를 펼쳐 [자녀에게 대신 신청 알림 보내기] 를 누르면 여기에 쌓입니다.",
+            fontSize = 14.sp,
+            color = Color.Gray
+        )
+    } else {
+        ui.familyRequests.forEach { request ->
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(14.dp)) {
+                    val title = ui.benefits.firstOrNull { it.id == request.benefitId }?.title ?: request.benefitId
+                    Text(title, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Ink)
+                    Text("${request.requestedAt} · ${request.channel}", fontSize = 13.sp, color = Green)
+                }
+            }
+        }
     }
 }
 
@@ -5648,10 +6092,72 @@ private fun ProfileScreen(
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
     onOpenWidgetGuide: () -> Unit,
+    onWakeToggle: (Boolean) -> Unit,
+    onChangeMapApp: () -> Unit,
+    tab: String,
+    onTab: (String) -> Unit,
     onBack: () -> Unit
 ) {
-    ScreenColumn(title = "내 정보", onBack = onBack) {
-        val profile = ui.userProfile
+    val profile = ui.userProfile
+    ScreenColumn(
+        title = "내 정보·설정",
+        onBack = onBack,
+        tabs = listOf(
+            MainActivity.PageTab("me", "회원정보"),
+            MainActivity.PageTab("widget", "위젯·측면버튼 안내")
+        ),
+        selectedTab = tab,
+        onSelectTab = onTab
+    ) {
+        if (tab == "widget") {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.White)
+            ) {
+                Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("상시 음성 호출", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
+                        Text("\"길안내\"라고 부르면 앱이 열립니다", fontSize = 14.sp, color = Color.Gray)
+                    }
+                    Switch(checked = ui.wakeEnabled, onCheckedChange = onWakeToggle)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = Pale)
+            ) {
+                Column(Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("📱 위젯 추가 & 측면 버튼 설정", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
+                    Text(
+                        "홈 화면에 큰 길안내 버튼을 놓고, 전원(측면) 버튼을 두 번 누르면 바로 음성 안내가 시작되게 할 수 있어요.",
+                        fontSize = 14.sp,
+                        color = Ink
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = onOpenWidgetGuide, modifier = Modifier.fillMaxWidth().height(54.dp)) {
+                        Icon(Icons.Default.Widgets, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("설정 방법 보기", fontSize = 16.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = onChangeMapApp,
+                modifier = Modifier.fillMaxWidth().height(54.dp)
+            ) {
+                Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("지도 앱: ${ui.preferredMapApp?.label ?: "아직 고르지 않았어요"}", fontSize = 16.sp)
+            }
+            return@ScreenColumn
+        }
+
         if (profile == null) {
             Text("아직 로그인하지 않았어요.", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
             Spacer(Modifier.height(10.dp))
@@ -5700,27 +6206,14 @@ private fun ProfileScreen(
         }
         Spacer(Modifier.height(14.dp))
 
-        Text("먹고 있는 약", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
+        Text("카드 요약", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Ink)
         Spacer(Modifier.height(6.dp))
-        if (ui.medications.isEmpty()) {
-            Text("등록된 약이 없어요. 회원정보 수정에서 추가할 수 있어요.", fontSize = 15.sp, color = Color.Gray)
-        } else {
-            ui.medications.forEach { med ->
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color.White)
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        Text(med.name, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Ink)
-                        Text(med.doseSummaryText(), fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
-                        Text("복용 알림: ${med.alarmTimesText()}", fontSize = 14.sp, color = Color.DarkGray)
-                    }
-                }
-            }
-        }
+        Text(
+            "복용약 · 건강검진 · 가족 연락처는 각 메뉴에서 확인하실 수 있어요",
+            fontSize = 14.sp,
+            color = Color.Gray
+        )
         Spacer(Modifier.height(8.dp))
-
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
@@ -5730,33 +6223,10 @@ private fun ProfileScreen(
                 Text("혜택 기준 나이", fontSize = 15.sp, color = Color.Gray)
                 Text("만 ${profile.age()}세", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Ink)
                 Text(
-                    "생년월일로 계산한 나이예요. 복지 혜택 화면에서 이 나이 기준으로 받을 수 있는 혜택을 보여 드립니다.",
+                    "생년월일로 계산한 나이예요. 나라 혜택 화면에서 이 나이 기준으로 받을 수 있는 혜택을 보여 드립니다.",
                     fontSize = 14.sp,
                     color = Color.DarkGray
                 )
-            }
-        }
-        Spacer(Modifier.height(14.dp))
-
-        // v0.8.0 위젯·측면 버튼 안내 (내 정보에서도 볼 수 있게)
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = Pale)
-        ) {
-            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                Text("📱 위젯 추가 & 측면 버튼 설정", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Green)
-                Text(
-                    "홈 화면에 큰 길안내 버튼을 놓고, 전원(측면) 버튼을 두 번 누르면 바로 음성 안내가 시작되게 할 수 있어요.",
-                    fontSize = 14.sp,
-                    color = Ink
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(onClick = onOpenWidgetGuide, modifier = Modifier.fillMaxWidth().height(50.dp)) {
-                    Icon(Icons.Default.Widgets, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("설정 방법 보기", fontSize = 16.sp)
-                }
             }
         }
         Spacer(Modifier.height(14.dp))
@@ -5774,10 +6244,6 @@ private fun ProfileScreen(
         )
         Spacer(Modifier.height(16.dp))
 
-        Button(onClick = onBack, modifier = Modifier.fillMaxWidth().height(56.dp)) {
-            Text("홈으로", fontSize = 19.sp)
-        }
-        Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = onLogout, modifier = Modifier.fillMaxWidth().height(52.dp)) {
             Text("로그아웃", fontSize = 17.sp)
         }
@@ -7067,27 +7533,33 @@ private fun FamilyChatDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("💬 가족 단톡방 연결", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
+        title = { Text("💬 가족 카톡 설정", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = Ink) },
         text = {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                 Text(
-                    "가족 오픈채팅방 링크를 넣어 두면 다음부터는 버튼 한 번으로 방을 열 수 있어요.",
+                    "일반 단톡방은 링크가 없으니 카톡을 바로 열어 가족방을 선택하세요. 오픈채팅방 링크가 있을 때만 입력하세요.",
                     fontSize = 15.sp,
                     color = Ink
                 )
                 Spacer(Modifier.height(8.dp))
+                Button(onClick = onOpenLink, modifier = Modifier.fillMaxWidth().height(50.dp)) {
+                    Icon(Icons.Default.Chat, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("카카오톡 바로 열기", fontSize = 16.sp)
+                }
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = draft,
                     onValueChange = onDraftChange,
-                    label = { Text("오픈채팅방 링크 (https://open.kakao.com/...)") },
+                    label = { Text("오픈채팅방 링크 (선택)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Text("비워 두고 저장하면 링크를 지웁니다.", fontSize = 12.sp, color = Color.Gray)
+                Text("예: https://open.kakao.com/o/abcd1234 · 비워 두고 저장하면 링크를 지웁니다.", fontSize = 12.sp, color = Color.Gray)
                 Spacer(Modifier.height(10.dp))
                 if (savedUrl.isNotBlank()) {
                     OutlinedButton(onClick = onOpenLink, modifier = Modifier.fillMaxWidth().height(50.dp)) {
-                        Text("저장된 단톡방 열기", fontSize = 16.sp)
+                        Text("저장된 오픈채팅방 열기", fontSize = 16.sp)
                     }
                     Spacer(Modifier.height(8.dp))
                 }
@@ -7116,6 +7588,7 @@ private fun TaxiDialog(
     installedApps: List<String>,
     onLaunchApp: (String) -> Unit,
     onCall: (String) -> Unit,
+    onRequestFamily: () -> Unit,
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -7162,6 +7635,23 @@ private fun TaxiDialog(
                     Icon(Icons.Default.Call, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text("콜택시 전화 1644-2255", fontSize = 17.sp)
+                }
+                Spacer(Modifier.height(16.dp))
+                Text("가족에게 부탁하기", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Green)
+                Text(
+                    "가족에게 \"대신 택시를 불러 달라\"고 문자나 카톡을 보냅니다.",
+                    fontSize = 12.sp,
+                    color = Color.Gray
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onRequestFamily,
+                    modifier = Modifier.fillMaxWidth().height(58.dp),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    Icon(Icons.Default.Person, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("👨‍👩‍👧 가족에게 택시 불러달라고 하기", fontSize = 16.sp)
                 }
             }
         },
